@@ -336,9 +336,24 @@ final class GsProbe {
         throw last;
     }
 
+    /** 双路径：先 WiFi 物理网络（绕 VPN），IOException 时走系统默认网络重试一次，
+     *  防止 VPN 绑定改动绑到错误网络导致星核连接全灭。 */
     private String httpGet(String url, boolean tls, int readTimeoutMs) throws Exception {
-        logger.log("GET " + shorten(url));
-        HttpURLConnection conn = (HttpURLConnection) LanNetwork.openConnection(new URL(url));
+        try {
+            return httpGetPath(url, tls, readTimeoutMs, true);
+        } catch (IOException e) {
+            if (!LanNetwork.hasWifiNetwork()) throw e;
+            logger.log("WiFi 物理网络路径失败（" + e + "），改走系统默认网络重试");
+            return httpGetPath(url, tls, readTimeoutMs, false);
+        }
+    }
+
+    private String httpGetPath(String url, boolean tls, int readTimeoutMs,
+                               boolean wifiPath) throws Exception {
+        logger.log("GET " + shorten(url) + (wifiPath ? "（WiFi物理网络）" : "（默认网络）"));
+        HttpURLConnection conn = (HttpURLConnection) (wifiPath
+                ? LanNetwork.openConnection(new URL(url))
+                : LanNetwork.openConnectionDefault(new URL(url)));
         if (tls) {
             HttpsURLConnection https = (HttpsURLConnection) conn;
             https.setSSLSocketFactory(sslContext().getSocketFactory());

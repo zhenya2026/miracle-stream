@@ -1846,7 +1846,10 @@ public class MainActivity extends Activity {
                     appendLog("    原因: " + cause);
                     cause = cause.getCause();
                 }
-                setStatus("星核连接失败：请检查星核是否运行、PIN 是否正确，并至「我的」页面复制诊断日志",
+                String reason = e.getMessage() == null ? String.valueOf(e) : e.getMessage();
+                if (reason.length() > 90) reason = reason.substring(0, 90) + "…";
+                setStatus("星核连接失败：" + reason
+                        + "。请确认星核在计算机上运行、手机与计算机同一 WiFi，详情见诊断日志",
                         false);
             } finally {
                 busy = false;

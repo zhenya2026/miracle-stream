@@ -78,12 +78,22 @@ final class GsHostScanner {
         if (LanNetwork.vpnActive()) {
             logger.log("检测到 VPN 已连接，扫描改走 WiFi 物理网络（绕过 VPN）");
         }
+        logger.log("网络状态：VPN=" + LanNetwork.vpnActive()
+                + " WiFi物理网络=" + LanNetwork.hasWifiNetwork()
+                + " 手机WiFi IP=" + LanNetwork.selfIpv4());
         startDiscovery();
         List<String> targets = subnetTargets();
+        // 上次连接成功的星核 IP 优先直探：网段推导错/换网时也能找回主机
+        String remembered = context.getSharedPreferences("probe", Context.MODE_PRIVATE)
+                .getString("ip", "");
+        if (remembered != null && !remembered.isEmpty() && !targets.contains(remembered)) {
+            targets.add(0, remembered);
+            logger.log("优先探测上次连接的星核 IP: " + remembered);
+        }
         if (targets.isEmpty()) {
             logger.log("没拿到手机 WiFi 网段，只靠 mDNS 发现；确认手机连着 WiFi");
         } else {
-            logger.log("子网探测 " + targets.size() + " 个地址（47989/serverinfo，超时 600ms）…");
+            logger.log("子网探测 " + targets.size() + " 个地址（47989/serverinfo，超时 900ms）…");
             CountDownLatch latch = new CountDownLatch(targets.size());
             for (String ip : targets) {
                 if (!running.get()) break;
@@ -249,17 +259,32 @@ final class GsHostScanner {
         return null;
     }
 
-    /** 探测单个 IP 的 serverinfo，命中且是 GameStream 主机才上报。 */
+    private final java.util.concurrent.atomic.AtomicInteger probeErrors =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    /** 探测单个 IP 的 serverinfo，命中且是 GameStream 主机才上报。
+     *  双路径：先走 WiFi 物理网络（绕 VPN），失败再走系统默认网络兜底，
+     *  防止绑定到错误网络时整段扫描全灭。 */
     private void probeIp(String ip, String source) {
+        if (probeIpOnce(ip, source, true)) return;
+        probeIpOnce(ip, source, false);
+    }
+
+    private boolean probeIpOnce(String ip, String source, boolean wifiPath) {
         HttpURLConnection conn = null;
         try {
             URL url = new URL("http://" + ip + ":47989/serverinfo?uniqueid=scan&uuid=scan");
-            conn = (HttpURLConnection) LanNetwork.openConnection(url);
-            conn.setConnectTimeout(600);
+            conn = (HttpURLConnection) (wifiPath
+                    ? LanNetwork.openConnection(url)
+                    : LanNetwork.openConnectionDefault(url));
+            conn.setConnectTimeout(900);
             conn.setReadTimeout(1500);
             conn.setRequestProperty("User-Agent", "miracle-stream-probe");
             int code = conn.getResponseCode();
-            if (code != 200) return;
+            if (code != 200) {
+                logger.log("探测 " + ip + " 返回 HTTP " + code + "（非星核 serverinfo）");
+                return true;
+            }
             String body;
             try (InputStream in = conn.getInputStream()) {
                 java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
@@ -270,14 +295,22 @@ final class GsHostScanner {
             }
             String hostname = GsProbe.tag(body, "hostname");
             String state = GsProbe.tag(body, "state");
-            if (hostname.isEmpty() && state.isEmpty()) return; // 不是 GameStream 主机
+            if (hostname.isEmpty() && state.isEmpty()) {
+                logger.log("探测 " + ip + " 有响应但不是星核/GameStream 主机");
+                return true;
+            }
             if (seen.add(ip)) {
                 String name = hostname.isEmpty() ? "(无名主机)" : hostname;
                 logger.log("发现主机: " + name + " @ " + ip + "（" + source + "）状态 " + state);
                 callback.onFound(ip, name, source);
             }
-        } catch (Exception ignored) {
-            // 连不上/超时就是没主机，静默
+            return true;
+        } catch (Exception e) {
+            // 连不上多半是没主机；抽样打前几条错误，绑定路径异常时能定位
+            if (!wifiPath && probeErrors.incrementAndGet() <= 3) {
+                logger.log("探测 " + ip + " 失败（双路径均不通）: " + e);
+            }
+            return false;
         } finally {
             if (conn != null) conn.disconnect();
         }

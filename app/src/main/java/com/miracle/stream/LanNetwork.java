@@ -134,13 +134,17 @@ final class LanNetwork {
             try {
                 LinkProperties props = cm.getLinkProperties(wifi);
                 if (props != null) {
+                    String fallback = null;
                     for (LinkAddress la : props.getLinkAddresses()) {
                         InetAddress addr = la.getAddress();
                         if (addr instanceof Inet4Address
                                 && !addr.isLoopbackAddress()) {
-                            return addr.getHostAddress();
+                            String ip = addr.getHostAddress();
+                            if (isLanHost(ip)) return ip; // 优先私网地址
+                            if (fallback == null) fallback = ip;
                         }
                     }
+                    if (fallback != null) return fallback;
                 }
             } catch (Exception ignored) {
             }
@@ -204,6 +208,16 @@ final class LanNetwork {
             wifi.bindSocket(socket);
         } catch (IOException ignored) {
         }
+    }
+
+    /** 是否已绑定到 WiFi 物理网络（日志/双路径兜底判断用）。 */
+    static boolean hasWifiNetwork() {
+        return wifiNetwork() != null;
+    }
+
+    /** 不绑定、走系统默认网络的 HTTP 连接（WiFi 绑定路径失败时兜底重试）。 */
+    static URLConnection openConnectionDefault(URL url) throws IOException {
+        return url.openConnection();
     }
 
     /** HTTP 连接：局域网目标经 WiFi 物理网络打开，远程走默认网络。 */

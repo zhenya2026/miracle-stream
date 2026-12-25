@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -15,6 +16,27 @@ import (
 func (h *Host) serveWeb() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", h.webIndex)
+	mux.HandleFunc("/api/identity", func(w http.ResponseWriter, r *http.Request) {
+		// 单实例探针：新版双击时靠它确认占端口的是本程序旧实例
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"app": "miracle-stream-host", "name": h.name,
+			"control_port": h.cfg.ControlPort,
+		})
+	})
+	mux.HandleFunc("/api/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		// 仅本机网页界面（127.0.0.1）可达；新版双击时请旧实例优雅退出
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		log.Printf("收到本机退出请求（新版主机启动），旧实例退出")
+		w.WriteHeader(http.StatusOK)
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			os.Exit(0)
+		}()
+	})
 	mux.HandleFunc("/api/status", h.webStatus)
 	mux.HandleFunc("/api/pin/regen", func(w http.ResponseWriter, r *http.Request) {
 		pin := h.newPIN()
