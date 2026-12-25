@@ -70,7 +70,7 @@ import java.util.Locale;
  * EXTRA_MODE="gs" 为星核。星核模式下麦克风、文件传输、剪贴板、
  * 配对口令、远程关机/重启、声音不可用（菜单按钮带 ，点了弹说明不执行假动作）。
  * 分辨率读 stream/width,height（intent extra 优先，默认 2340x1080）完整等比显示不裁切不变形；
- * 右侧竖排快捷栏（操作/键盘/显示桌面/所有窗口/收起）+ 右侧半屏抽屉五页签面板（操作/显示/外设/安全/更多），
+ * 单菜单一体：右上角悬浮按钮打开右侧半屏抽屉（快捷操作在面板顶部），点空白关闭；
  * 性能叠加（fps/码率/丢帧）由 stream/perfOverlay 控制；stream/viewOnly 观看模式禁用全部输入发送；
  * 画中画小窗时切后台不断开，非画中画切后台（onPause）立即断开防发热。
  */
@@ -111,8 +111,7 @@ public class StreamActivity extends Activity {
     private boolean displayRestoreSent;
     private boolean inPip;
     private boolean menuVisibleState = true;
-    private boolean railCollapsed;
-    private boolean chromeSuppressed; // 手柄键位编辑时隐藏快捷栏/悬浮按钮，防挡「完成」
+    private boolean chromeSuppressed; // 手柄键位编辑时隐藏悬浮按钮，防挡「完成」
     private int currentTab;
     private final Button[] tabButtons = new Button[5];
     private final LinearLayout[] tabPages = new LinearLayout[5];
@@ -122,7 +121,7 @@ public class StreamActivity extends Activity {
     private static final int[] FPS_CHOICES = {30, 60, 90, 120, 144};
     private static final int[] QUALITY_KBPS = {0, 8000, 14000, 30000}; // 自动/高清/超清/原画，第5个为自定义
     private static final int[][] RESOLUTION_CHOICES = {{2340, 1080}, {1950, 900}, {1560, 720}};
-    private LinearLayout rightRail;
+    private View menuScrim; // 菜单打开时的全屏透明遮罩：点菜单外空白关闭
     private TextView perfOverlayView;
     private TextView trafficView;
     private Button viewOnlyButton;
@@ -374,6 +373,23 @@ public class StreamActivity extends Activity {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         statusRow.addView(overlayButton("收起 ›", v -> setMenuVisible(false)));
         menuPanel.addView(statusRow);
+
+        // 快捷操作（原右侧竖排快捷栏并入面板，单菜单一体）：键盘/显示桌面/所有窗口
+        LinearLayout quickRow = menuRow();
+        quickRow.addView(overlayButton("⌨ 键盘", v -> {
+            setMenuVisible(false);
+            setKeyboardOpen(!keyboardOpen);
+        }));
+        quickRow.addView(overlayButton("显示桌面", v -> {
+            setMenuVisible(false);
+            shortcut(0x44, 8, "显示桌面 Win+D");
+        }));
+        quickRow.addView(overlayButton("所有窗口", v -> {
+            setMenuVisible(false);
+            shortcut(0x09, 8, "所有窗口 Win+Tab");
+        }));
+        equalizeRow(quickRow);
+        menuPanel.addView(quickRow);
 
         // 五页签：操作 / 显示 / 外设 / 安全 / 更多（原创排版，分类参考常见远程工具）
         LinearLayout tabRow = menuRow();
@@ -759,13 +775,25 @@ public class StreamActivity extends Activity {
         FrameLayout.LayoutParams menuLp = new FrameLayout.LayoutParams(
                 drawerWidthPx, FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.END | Gravity.CENTER_VERTICAL);
-        menuLp.rightMargin = dp(72); // 面板在快捷栏左侧，两者并存（UU 式）
+        menuLp.rightMargin = 0; // 单菜单贴右边缘（快捷栏已并入面板）
+        // 全屏透明遮罩垫在面板下层：菜单打开时点面板外空白即关闭，
+        // 触摸不穿透到串流画面/手柄层，避免误操作电脑
+        menuScrim = new View(this);
+        menuScrim.setVisibility(View.GONE);
+        menuScrim.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                setMenuVisible(false);
+            }
+            return true;
+        });
+        root.addView(menuScrim, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         root.addView(menuScroll, menuLp);
         menuScroll.setTranslationX(drawerWidthPx); // 先藏在右边缘外，updateChrome 滑入
         menuScroll.setVisibility(View.INVISIBLE);
         menuPanel.setTag(menuScroll);
 
-        // 悬浮小按钮：快捷栏收起后（或手柄模式防挡按键时）常驻右上角，点开操作面板
+        // 悬浮小按钮：菜单唯一入口，菜单关闭时常驻右上角，点开菜单
         floatButton = new Button(this);
         floatButton.setText("");
         floatButton.setTextSize(16);
@@ -786,32 +814,6 @@ public class StreamActivity extends Activity {
         floatLp.topMargin = dp(10);
         floatLp.rightMargin = dp(10);
         root.addView(floatButton, floatLp);
-
-        // 右侧竖排快捷栏：菜单隐藏时常驻（手柄模式自动收成 ，防挡 B 键/扳机）
-        rightRail = new LinearLayout(this);
-        rightRail.setOrientation(LinearLayout.VERTICAL);
-        rightRail.setGravity(Gravity.CENTER_HORIZONTAL);
-        GradientDrawable railBg = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{Color.argb(150, 42, 50, 66), Color.argb(150, 20, 26, 38)});
-        railBg.setCornerRadius(dp(18));
-        railBg.setStroke(dp(1), Color.argb(66, 255, 255, 255));
-        rightRail.setBackground(railBg);
-        rightRail.setPadding(dp(4), dp(6), dp(4), dp(6));
-        rightRail.setVisibility(View.GONE);
-        rightRail.addView(railButton("\n操作", v -> setMenuVisible(!menuVisibleState)));
-        rightRail.addView(railButton("⌨\n键盘", v -> setKeyboardOpen(!keyboardOpen)));
-        rightRail.addView(railButton("\n显示桌面", v -> shortcut(0x44, 8, "显示桌面 Win+D")));
-        rightRail.addView(railButton("\n所有窗口", v -> shortcut(0x09, 8, "所有窗口 Win+Tab")));
-        rightRail.addView(railButton("›\n收起", v -> {
-            railCollapsed = true;
-            updateChrome();
-        }));
-        FrameLayout.LayoutParams railLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.END | Gravity.CENTER_VERTICAL);
-        railLp.rightMargin = dp(8);
-        root.addView(rightRail, railLp);
 
         // 性能叠加：左上角小字 fps/码率/丢帧，stream/perfOverlay 控制显隐
         perfOverlayView = new TextView(this);
@@ -874,7 +876,7 @@ public class StreamActivity extends Activity {
         refreshMenuLabels();
         if (viewOnly) {
             appendLog("观看模式已开启：仅显示画面，不发送任何输入；可在菜单「操作」页退出");
-            Toast.makeText(this, "观看模式：仅观看不控制，点击右侧「操作」可退出",
+            Toast.makeText(this, "观看模式：仅观看不控制，点击右上角按钮打开菜单可退出",
                     Toast.LENGTH_LONG).show();
         }
         if (remote) appendLog("远程直连主机 " + host + "（5G/外网）");
@@ -1041,7 +1043,7 @@ public class StreamActivity extends Activity {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
         inPip = isInPictureInPictureMode;
         appendLog(isInPictureInPictureMode
-                ? "已进入画中画，隐藏快捷栏/菜单，串流继续"
+                ? "已进入画中画，隐藏菜单，串流继续"
                 : "已退出画中画，恢复全屏串流界面");
         if (!isInPictureInPictureMode) hideSystemBars();
         updateChrome();
@@ -1367,24 +1369,19 @@ public class StreamActivity extends Activity {
         if (inputMode == MODE_GAMEPAD) return true;
         if (session == null) return true;
         if (viewOnly) {
-            // 观看模式：只允许点上边缘呼出菜单（退出观看走菜单），其余触摸不发给电脑
-            if (e.getActionMasked() == MotionEvent.ACTION_DOWN
-                    && e.getY() < dp(28)) {
-                setMenuVisible(true);
-            }
+            // 观看模式：触摸不发给电脑；菜单只由右上角悬浮按钮打开（退出观看走菜单）
             return true;
         }
         int action = e.getActionMasked();
         switch (action) {
             case MotionEvent.ACTION_DOWN: {
                 float x = e.getX(), y = e.getY();
-                // 点屏幕上边缘呼出菜单（不发给电脑，整段手势忽略）
-                if (y < dp(28)) {
-                    ignoreGesture = true;
-                    setMenuVisible(true);
-                    return true;
-                }
+                // 屏幕上方不再是菜单热区（横屏误触）：菜单只由右上角悬浮按钮打开
                 ignoreGesture = false;
+                // 滑动中途不让父容器/系统手势抢走触摸（防断触）
+                if (view.getParent() != null) {
+                    view.getParent().requestDisallowInterceptTouchEvent(true);
+                }
                 downX = lastX = x; downY = lastY = y;
                 downMs = System.currentTimeMillis();
                 movedFar = false; scrolled = false; rightFired = false;
@@ -1409,12 +1406,17 @@ public class StreamActivity extends Activity {
                 handler.removeCallbacks(longPressRunnable);
                 if (e.getPointerCount() >= 2) {
                     lastScrollY = centroidY(e);
+                    // 多指期间单指锚点跟随主指，回到单指时不跳变不断触
+                    int pIdx = e.findPointerIndex(primaryPointerId);
+                    if (pIdx >= 0) { lastX = e.getX(pIdx); lastY = e.getY(pIdx); }
                 }
                 break;
             }
             case MotionEvent.ACTION_MOVE: {
                 if (ignoreGesture) return true;
                 if (e.getPointerCount() >= 2) {
+                    int pIdx = e.findPointerIndex(primaryPointerId);
+                    if (pIdx >= 0) { lastX = e.getX(pIdx); lastY = e.getY(pIdx); }
                     if (maxPointers < 3) { // 三指手势不滚动
                         float cy = centroidY(e);
                         scrollAccum += (cy - lastScrollY) * 2f;
@@ -1429,8 +1431,19 @@ public class StreamActivity extends Activity {
                     break;
                 }
                 int idx = e.findPointerIndex(primaryPointerId);
-                if (idx < 0) idx = 0;
+                if (idx < 0) {
+                    // 主指已抬起但手势未结束：接管剩余手指并重置锚点，防坐标跳变断触
+                    idx = 0;
+                    primaryPointerId = e.getPointerId(0);
+                    lastX = downX = e.getX(0);
+                    lastY = downY = e.getY(0);
+                }
                 float x = e.getX(idx), y = e.getY(idx);
+                // 坐标跳变过滤：单事件位移异常大视为触摸不连续，重置锚点不发送
+                if (Math.abs(x - lastX) > dp(160) || Math.abs(y - lastY) > dp(160)) {
+                    lastX = x; lastY = y;
+                    break;
+                }
                 if (Math.abs(x - downX) + Math.abs(y - downY) > dp(12)) {
                     if (!movedFar) {
                         movedFar = true;
@@ -1446,15 +1459,28 @@ public class StreamActivity extends Activity {
                     sendAbs(x, y);
                 } else {
                     float speed = MOUSE_SPEEDS[mouseSpeedIdx];
-                    pendingDx += (x - lastX) * speed;
-                    pendingDy += (y - lastY) * speed;
-                    long now = System.currentTimeMillis();
-                    if (now - lastMoveSentMs >= 8
-                            && (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1)) {
-                        int dx = Math.round(pendingDx);
-                        int dy = Math.round(pendingDy);
-                        session.mouseMoveRel(dx, dy);
-                        pendingDx -= dx; pendingDy -= dy; lastMoveSentMs = now;
+                    // 历史采样点逐段累加，滑动轨迹不丢段（防断触/跳格）
+                    float hx = lastX, hy = lastY;
+                    for (int h = 0; h < e.getHistorySize(); h++) {
+                        float px = e.getHistoricalX(idx, h);
+                        float py = e.getHistoricalY(idx, h);
+                        if (Math.abs(px - hx) <= dp(160) && Math.abs(py - hy) <= dp(160)) {
+                            pendingDx += (px - hx) * speed;
+                            pendingDy += (py - hy) * speed;
+                        }
+                        hx = px; hy = py;
+                    }
+                    pendingDx += (x - hx) * speed;
+                    pendingDy += (y - hy) * speed;
+                    // 不再 UI 层 8ms 限频饿死：整型部分立即发，余数保留累加；
+                    // 会话层 16ms 合并 + tick 定时冲刷兜底
+                    if (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1) {
+                        int dx = (int) pendingDx;
+                        int dy = (int) pendingDy;
+                        if (dx != 0 || dy != 0) {
+                            session.mouseMoveRel(dx, dy);
+                            pendingDx -= dx; pendingDy -= dy;
+                        }
                     }
                 }
                 lastX = x; lastY = y;
@@ -1464,15 +1490,31 @@ public class StreamActivity extends Activity {
                 if (ignoreGesture) return true;
                 // 按住一指、第二指轻点=右键（Moonlight 原版）；双指同落同起在 ACTION_UP 处理
                 long held = System.currentTimeMillis() - downMs;
-                if (maxPointers == 2 && !scrolled && !rightFired && held < 600) {
+                if (maxPointers == 2 && !scrolled && !rightFired && held < 600
+                        && !movedFar) {
                     click(3);
                     rightFired = true;
                     appendLog("手势：按住+第二指轻点=右键");
+                }
+                // 剩余手指接管为单指滑动：重置锚点防跳变，滑动不断触
+                int upIdx = e.getActionIndex();
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                    if (i == upIdx) continue;
+                    primaryPointerId = e.getPointerId(i);
+                    lastX = downX = e.getX(i);
+                    lastY = downY = e.getY(i);
+                    movedFar = true; // 已是多指手势，松开不误发左键
+                    break;
                 }
                 break;
             }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
+                if (action == MotionEvent.ACTION_CANCEL) {
+                    appendLog("触摸被系统取消（ACTION_CANCEL），手势结束");
+                    maxPointers = 0;
+                    primaryPointerId = -1;
+                }
                 handler.removeCallbacks(longPressRunnable);
                 if (ignoreGesture) { ignoreGesture = false; break; }
                 if (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1) {
@@ -1529,9 +1571,9 @@ public class StreamActivity extends Activity {
                         + "长按：右键\n"
                         + "双指上下滑动：滚轮滚动\n"
                         + "三指轻点：呼出/收起键盘\n\n"
-                        + "【快捷栏与菜单】\n"
-                        + "右侧快捷栏：操作（打开面板）/键盘/显示桌面/所有窗口/收起；"
-                        + "收起后点击右上角  打开面板。手柄模式下快捷栏自动收起为 ，避免遮挡按键。\n"
+                        + "【菜单】\n"
+                        + "点击右上角  打开菜单（键盘/显示桌面/所有窗口都在菜单顶部）；"
+                        + "点击菜单外空白处或「收起」关闭菜单。\n"
                         + "操作面板分为操作、显示、外设、安全、更多五个页面；帧率、画质与分辨率修改后重新连接生效。\n"
                         + "观看模式下仅可观看，在「操作」页退出；画中画位于「显示」页，启用后串流保持连接。\n\n"
                         + "画面为完整等比显示，不裁切。")
@@ -1638,7 +1680,7 @@ public class StreamActivity extends Activity {
         for (int i = 0; i < modeButtons.length; i++) {
             setChipSelected(modeButtons[i], i == mode);
         }
-        updateChrome(); // 手柄模式快捷栏收成 ，防挡按键
+        updateChrome(); // 手柄模式悬浮按钮为菜单入口
         appendLog("输入模式=" + (mode == MODE_GAMEPAD
                 ? "虚拟手柄（已锁定，点击按键外区域不切换至键鼠模式；点击  打开菜单）"
                 : mode == MODE_TOUCH ? "触摸屏（点击定位，长按右键，三指轻点呼出键盘）"
@@ -1864,25 +1906,6 @@ public class StreamActivity extends Activity {
     private static int saneDimension(int v, int fallback) {
         if (v < 320 || v > 7680) return fallback;
         return v - (v % 2);
-    }
-
-    /** 右侧快捷栏按钮：窄竖排、半透明。 */
-    private Button railButton(String text, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setTextSize(12);
-        b.setTextColor(Color.argb(235, 255, 255, 255));
-        b.setAllCaps(false);
-        b.setBackground(frostedBg(false));
-        b.setStateListAnimator(null);
-        b.setElevation(dp(2));
-        b.setPadding(dp(2), dp(4), dp(2), dp(4));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(52), dp(48));
-        lp.topMargin = dp(4);
-        lp.bottomMargin = dp(4);
-        b.setLayoutParams(lp);
-        b.setOnClickListener(listener);
-        return b;
     }
 
     // ---------- 电脑主机程序通道（HelperClient） ----------
@@ -2678,13 +2701,13 @@ public class StreamActivity extends Activity {
     }
 
     /**
-     * 悬浮层显隐总控：菜单面板 / 右侧快捷栏 /  / 性能叠加。
-     * 菜单开时只显示面板；菜单关时显示快捷栏（收起后或手柄模式显示 ）；
+     * 悬浮层显隐总控：菜单面板 / 空白遮罩 / 悬浮按钮 / 性能叠加。
+     * 单菜单一体：打开显示面板+遮罩（点空白关闭），关闭只留悬浮按钮入口；
      * 画中画与手柄键位编辑时全部隐藏。性能叠加在菜单关时按 perfOverlay 显示。
      */
     private void updateChrome() {
         if (menuPanel == null || menuScroll == null) return;
-        boolean menu = menuVisibleState && !inPip;
+        boolean menu = menuVisibleState && !inPip && !chromeSuppressed; // 键位编辑时面板+遮罩全隐，不挡拖拽
         if (menu && !drawerShown) {
             drawerShown = true;
             menuScroll.animate().cancel();
@@ -2706,14 +2729,12 @@ public class StreamActivity extends Activity {
                         }).start();
             }
         }
-        boolean rail = !railCollapsed && !chromeSuppressed && !inPip
-                && inputMode != MODE_GAMEPAD;
-        if (rightRail != null) {
-            rightRail.setVisibility(rail ? View.VISIBLE : View.GONE);
+        if (menuScrim != null) {
+            menuScrim.setVisibility(menu ? View.VISIBLE : View.GONE);
         }
         if (floatButton != null) {
-            boolean showFloat = !menu && !chromeSuppressed && !inPip
-                    && (railCollapsed || inputMode == MODE_GAMEPAD);
+            // 菜单唯一入口：关闭时显示悬浮按钮，打开时隐藏
+            boolean showFloat = !menu && !chromeSuppressed && !inPip;
             floatButton.setVisibility(showFloat ? View.VISIBLE : View.GONE);
         }
         if (perfOverlayView != null) {
