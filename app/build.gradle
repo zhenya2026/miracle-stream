@@ -10,8 +10,8 @@ android {
         applicationId 'com.miracle.stream'
         minSdk 26
         targetSdk 34
-        versionCode 22
-        versionName '2.2-taskmgr-fix'
+        versionCode 23
+        versionName '2.3-drawer-menu'
     }
 
     signingConfigs {

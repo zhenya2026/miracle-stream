@@ -32,6 +32,8 @@ import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.MotionEvent;
+import android.view.animation.AccelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowInsets;
@@ -68,7 +70,7 @@ import java.util.Locale;
  * EXTRA_MODE="gs" 为星核。星核模式下麦克风、文件传输、剪贴板、
  * 配对口令、远程关机/重启、声音不可用（菜单按钮带 ✕，点了弹说明不执行假动作）。
  * 分辨率读 stream/width,height（intent extra 优先，默认 2340x1080）完整等比显示不裁切不变形；
- * 右侧竖排快捷栏（操作/键盘/显示桌面/所有窗口/收起）+ 五页签操作面板（操作/显示/外设/安全/更多），
+ * 右侧竖排快捷栏（操作/键盘/显示桌面/所有窗口/收起）+ 右侧半屏抽屉五页签面板（操作/显示/外设/安全/更多），
  * 性能叠加（fps/码率/丢帧）由 stream/perfOverlay 控制；stream/viewOnly 观看模式禁用全部输入发送；
  * 画中画小窗时切后台不断开，非画中画切后台（onPause）立即断开防发热。
  */
@@ -190,6 +192,9 @@ public class StreamActivity extends Activity {
     private static final String[] MOUSE_SPEED_LABELS = {"慢", "中", "快"};
     private FrameLayout rootLayout;
     private LinearLayout menuPanel;
+    private ScrollView menuScroll; // 右侧半屏抽屉容器
+    private int drawerWidthPx;
+    private boolean drawerShown; // 抽屉当前是否处于打开（或滑入中）状态
     private Button floatButton;
     private KeyboardCaptureView keyboardCapture;
     private boolean keyboardOpen;
@@ -335,28 +340,37 @@ public class StreamActivity extends Activity {
         root.addView(gamepadOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 菜单面板：半透明圆角浮动面板（非全屏色块），分组排版；默认隐藏，打开后不自动隐藏、手动收起
+        // 菜单抽屉：右侧半屏滑出面板，左侧串流画面可见；半透明深色、仅左侧圆角。
+        // 打开后不自动隐藏，手动点「收起」才滑回右侧。
         menuPanel = new LinearLayout(this);
         menuPanel.setOrientation(LinearLayout.VERTICAL);
+        // iOS 毛玻璃：半透明深色渐变 + 细白描边 + 柔和阴影（安卓无窗口内背景模糊 API，
+        // 以高透叠层模拟磨砂感，左侧画面透过面板仍可辨）
         GradientDrawable menuBg = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{Color.argb(225, 24, 33, 47), Color.argb(225, 14, 20, 29)});
-        menuBg.setCornerRadius(dp(24));
-        menuBg.setStroke(dp(1), Color.argb(120, 90, 110, 140));
+                new int[]{Color.argb(175, 42, 50, 66), Color.argb(175, 20, 26, 38)});
+        float corner = dp(20);
+        // 圆角顺序：左上、右上、右下、左下（每角 x/y）；贴右边缘的两角为直角
+        menuBg.setCornerRadii(new float[]{corner, corner, 0, 0, 0, 0, corner, corner});
+        menuBg.setStroke(dp(1), Color.argb(66, 255, 255, 255));
         menuPanel.setBackground(menuBg);
-        menuPanel.setElevation(dp(10));
-        menuPanel.setPadding(dp(16), dp(12), dp(16), dp(14));
+        menuPanel.setElevation(dp(16));
+        if (Build.VERSION.SDK_INT >= 28) {
+            menuPanel.setOutlineAmbientShadowColor(Color.argb(90, 0, 0, 0));
+            menuPanel.setOutlineSpotShadowColor(Color.argb(90, 0, 0, 0));
+        }
+        menuPanel.setPadding(dp(14), dp(12), dp(14), dp(14));
 
         LinearLayout statusRow = new LinearLayout(this);
         statusRow.setOrientation(LinearLayout.HORIZONTAL);
         statusRow.setGravity(Gravity.CENTER_VERTICAL);
         statusView = new TextView(this);
         statusView.setTextColor(Color.WHITE);
-        statusView.setTextSize(15);
+        statusView.setTextSize(13);
         statusView.setText(sessionStatus);
         statusRow.addView(statusView, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        statusRow.addView(overlayButton("收起 ▴", v -> setMenuVisible(false)));
+        statusRow.addView(overlayButton("收起 ›", v -> setMenuVisible(false)));
         menuPanel.addView(statusRow);
 
         // 五页签：操作 / 显示 / 外设 / 安全 / 更多（原创排版，分类参考常见远程工具）
@@ -742,15 +756,20 @@ public class StreamActivity extends Activity {
         equalizeRow(moreRow);
         morePage.addView(moreRow);
 
-        ScrollView menuScroll = new ScrollView(this);
+        menuScroll = new ScrollView(this);
         menuScroll.setVerticalScrollBarEnabled(false);
-        menuScroll.addView(menuPanel);
+        menuScroll.setFillViewport(true);
+        menuScroll.addView(menuPanel, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        // 抽屉宽约占屏宽 46%（300~430dp），全高贴右；左侧画面保持可见、可操作
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        drawerWidthPx = Math.min(dp(430), Math.max(dp(300), (int) (screenW * 0.46f)));
         FrameLayout.LayoutParams menuLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP);
-        menuLp.setMargins(dp(14), dp(12), dp(14), 0);
+                drawerWidthPx, FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.END | Gravity.CENTER_VERTICAL);
         root.addView(menuScroll, menuLp);
-        menuScroll.setVisibility(View.VISIBLE);
+        menuScroll.setTranslationX(drawerWidthPx); // 先藏在右边缘外，updateChrome 滑入
+        menuScroll.setVisibility(View.INVISIBLE);
         menuPanel.setTag(menuScroll);
 
         // 悬浮小按钮：快捷栏收起后（或手柄模式防挡按键时）常驻右上角，点开操作面板
@@ -759,9 +778,11 @@ public class StreamActivity extends Activity {
         floatButton.setTextSize(16);
         floatButton.setTextColor(Color.argb(200, 255, 255, 255));
         floatButton.setAllCaps(false);
-        GradientDrawable floatBg = new GradientDrawable();
-        floatBg.setColor(Color.argb(90, 20, 24, 30));
-        floatBg.setCornerRadius(dp(20));
+        GradientDrawable floatBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.argb(120, 52, 62, 80), Color.argb(120, 28, 36, 50)});
+        floatBg.setCornerRadius(dp(14));
+        floatBg.setStroke(dp(1), Color.argb(66, 255, 255, 255));
         floatButton.setBackground(floatBg);
         floatButton.setPadding(0, 0, 0, 0);
         floatButton.setVisibility(View.GONE);
@@ -777,10 +798,11 @@ public class StreamActivity extends Activity {
         rightRail = new LinearLayout(this);
         rightRail.setOrientation(LinearLayout.VERTICAL);
         rightRail.setGravity(Gravity.CENTER_HORIZONTAL);
-        GradientDrawable railBg = new GradientDrawable();
-        railBg.setColor(Color.argb(110, 16, 22, 32));
+        GradientDrawable railBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.argb(150, 42, 50, 66), Color.argb(150, 20, 26, 38)});
         railBg.setCornerRadius(dp(18));
-        railBg.setStroke(dp(1), Color.argb(90, 110, 130, 160));
+        railBg.setStroke(dp(1), Color.argb(66, 255, 255, 255));
         rightRail.setBackground(railBg);
         rightRail.setPadding(dp(4), dp(6), dp(4), dp(6));
         rightRail.setVisibility(View.GONE);
@@ -1059,7 +1081,7 @@ public class StreamActivity extends Activity {
             setKeyboardOpen(false);
             return;
         }
-        if (menuPanel != null && ((View) menuPanel.getTag()).getVisibility() == View.VISIBLE) {
+        if (menuVisibleState) {
             setMenuVisible(false);
             return;
         }
@@ -1625,19 +1647,24 @@ public class StreamActivity extends Activity {
         appendLog("声音=" + (muted ? "静音" : "开"));
     }
 
-    /** 选中态胶囊：绿渐变=选中，灰蓝=未选中（模式/页签/帧率/画质/分辨率共用）。 */
+    /**
+     * iOS 毛玻璃按钮背景：方正小圆角（12dp）、半透明白叠层、细白描边。
+     * 选中=iOS 蓝半透明，未选中=白玻璃（模式/页签/帧率/画质/分辨率共用）。
+     */
+    private GradientDrawable frostedBg(boolean selected) {
+        GradientDrawable chip = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                selected
+                        ? new int[]{Color.argb(222, 20, 140, 255), Color.argb(222, 0, 112, 235)}
+                        : new int[]{Color.argb(66, 255, 255, 255), Color.argb(38, 255, 255, 255)});
+        chip.setCornerRadius(dp(12));
+        chip.setStroke(dp(1), Color.argb(selected ? 96 : 58, 255, 255, 255));
+        return chip;
+    }
+
     private void setChipSelected(Button b, boolean selected) {
         if (b == null) return;
-        GradientDrawable chip = selected
-                ? new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                        new int[]{Color.rgb(45, 212, 191), Color.rgb(16, 140, 96)})
-                : new GradientDrawable();
-        if (!selected) {
-            chip.setColor(Color.argb(140, 44, 57, 76));
-            chip.setStroke(dp(1), Color.argb(90, 110, 130, 160));
-        }
-        chip.setCornerRadius(dp(999));
-        b.setBackground(chip);
+        b.setBackground(frostedBg(selected));
     }
 
     private void refreshMenuLabels() {
@@ -1837,10 +1864,9 @@ public class StreamActivity extends Activity {
         b.setTextSize(12);
         b.setTextColor(Color.argb(235, 255, 255, 255));
         b.setAllCaps(false);
-        GradientDrawable chip = new GradientDrawable();
-        chip.setColor(Color.argb(70, 60, 80, 105));
-        chip.setCornerRadius(dp(14));
-        b.setBackground(chip);
+        b.setBackground(frostedBg(false));
+        b.setStateListAnimator(null);
+        b.setElevation(dp(2));
         b.setPadding(dp(2), dp(4), dp(2), dp(4));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(52), dp(48));
         lp.topMargin = dp(4);
@@ -2572,8 +2598,8 @@ public class StreamActivity extends Activity {
     private void equalizeRow(LinearLayout row) {
         for (int i = 0; i < row.getChildCount(); i++) {
             View child = row.getChildAt(i);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1f);
-            if (i > 0) lp.leftMargin = dp(8);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            if (i > 0) lp.leftMargin = dp(6);
             child.setLayoutParams(lp);
         }
     }
@@ -2593,9 +2619,29 @@ public class StreamActivity extends Activity {
      * 画中画与手柄键位编辑时全部隐藏。性能叠加在菜单关时按 perfOverlay 显示。
      */
     private void updateChrome() {
-        if (menuPanel == null || menuPanel.getTag() == null) return;
+        if (menuPanel == null || menuScroll == null) return;
         boolean menu = menuVisibleState && !inPip;
-        ((View) menuPanel.getTag()).setVisibility(menu ? View.VISIBLE : View.GONE);
+        if (menu && !drawerShown) {
+            drawerShown = true;
+            menuScroll.animate().cancel();
+            menuScroll.setVisibility(View.VISIBLE);
+            menuScroll.setTranslationX(drawerWidthPx);
+            menuScroll.animate().translationX(0f).setDuration(240)
+                    .setInterpolator(new DecelerateInterpolator()).start();
+        } else if (!menu && drawerShown) {
+            drawerShown = false;
+            menuScroll.animate().cancel();
+            if (inPip) {
+                menuScroll.setVisibility(View.GONE);
+                menuScroll.setTranslationX(drawerWidthPx);
+            } else {
+                menuScroll.animate().translationX(drawerWidthPx).setDuration(200)
+                        .setInterpolator(new AccelerateInterpolator())
+                        .withEndAction(() -> {
+                            if (!drawerShown) menuScroll.setVisibility(View.GONE);
+                        }).start();
+            }
+        }
         boolean rail = !menu && !railCollapsed && !chromeSuppressed && !inPip
                 && inputMode != MODE_GAMEPAD;
         if (rightRail != null) {
@@ -2791,18 +2837,22 @@ public class StreamActivity extends Activity {
         }
     }
 
+    /** 抽屉内按钮：iOS 毛玻璃、方正小圆角、13sp、单行，不再用大胶囊铺满。 */
     private Button overlayButton(String text, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(14);
+        b.setTextSize(13);
         b.setTextColor(Color.rgb(235, 240, 247));
         b.setAllCaps(false);
-        GradientDrawable chip = new GradientDrawable();
-        chip.setColor(Color.argb(140, 44, 57, 76));
-        chip.setCornerRadius(dp(999));
-        chip.setStroke(dp(1), Color.argb(90, 110, 130, 160));
-        b.setBackground(chip);
-        b.setPadding(dp(14), dp(9), dp(14), dp(9));
+        b.setSingleLine(true);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setBackground(frostedBg(false));
+        b.setStateListAnimator(null); // 去掉默认按压抬升，保持毛玻璃柔和阴影
+        b.setElevation(dp(2));
+        b.setPadding(dp(8), dp(6), dp(8), dp(6));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(8);
