@@ -475,7 +475,7 @@ final class StreamSession implements StreamControl {
         // 立即 down/up 会被 Windows 外壳当作无效组合键吞掉。
         new Thread(() -> {
             keyEvent(vkCode, true, modifiers);
-            try { Thread.sleep(60); } catch (InterruptedException ignored) { }
+            try { Thread.sleep(150); } catch (InterruptedException ignored) { }
             keyEvent(vkCode, false, modifiers);
         }, "key-tap").start();
     }

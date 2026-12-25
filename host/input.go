@@ -130,7 +130,8 @@ func (in *InputInjector) Handle(msg map[string]any) {
 		}
 		if down {
 			// 手机端不单独发修饰键事件，按 modifiers 字段补按
-			for bit, mvk := range modifierVKs {
+			for _, m := range modifierOrder {
+				bit, mvk := m.bit, m.vk
 				if mods&bit != 0 && !in.pressedKeys[mvk] {
 					in.pressedKeys[mvk] = true
 					injectKey(mvk, true)
@@ -146,7 +147,8 @@ func (in *InputInjector) Handle(msg map[string]any) {
 		} else {
 			injectKey(vk, false)
 			in.pressedKeys[vk] = false
-			for bit, mvk := range modifierVKs {
+			for i := len(modifierOrder) - 1; i >= 0; i-- {
+				bit, mvk := modifierOrder[i].bit, modifierOrder[i].vk
 				if in.keyMods[vk]&bit != 0 {
 					in.pressedKeys[mvk] = false
 					injectKey(mvk, false)
@@ -166,7 +168,9 @@ func (in *InputInjector) Handle(msg map[string]any) {
 	}
 }
 
-var modifierVKs = map[int]int{1: vkShift, 2: vkControl, 4: 0x12, 8: 0x5B} // Shift/Ctrl/Alt/Win
+// 修饰键必须用左侧具体键码（左Shift 0xA0/左Ctrl 0xA2/左Alt 0xA4）：
+ // 通用 VK_SHIFT/VK_CONTROL 注入后 Ctrl+Shift+Esc 等组合键不被外壳识别。
+var modifierOrder = []struct{ bit, vk int }{{2, 0xA2}, {1, 0xA0}, {4, 0xA4}, {8, 0x5B}} // Ctrl->Shift->Alt->Win 顺序按下
 
 func mouseButtonName(msg map[string]any) string {
 	if name, ok := msg["button"].(string); ok {

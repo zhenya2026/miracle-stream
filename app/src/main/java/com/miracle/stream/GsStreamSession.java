@@ -225,13 +225,13 @@ final class GsStreamSession implements StreamControl {
         // 星核/Sunshine 只看 modifiers 位时 Win 组合键（Win+D/Win+Tab）不生效，
         // 必须显式发送修饰键实体事件（Win=0x5B），并留间隔再松开。
         new Thread(() -> {
-            int[][] mods = {{0x01, 0x10}, {0x02, 0x11}, {0x04, 0x12}, {0x08, 0x5B}};
+            int[][] mods = {{0x02, 0xA2}, {0x01, 0xA0}, {0x04, 0xA4}, {0x08, 0x5B}}; // 左Ctrl/左Shift/左Alt/Win，Ctrl+Shift+Esc 需具体键码
             for (int[] m : mods) {
                 if ((modifiers & m[0]) != 0) keyEvent(m[1], true, modifiers);
             }
             try { Thread.sleep(30); } catch (InterruptedException ignored) { }
             keyEvent(vkCode, true, modifiers);
-            try { Thread.sleep(60); } catch (InterruptedException ignored) { }
+            try { Thread.sleep(150); } catch (InterruptedException ignored) { }
             keyEvent(vkCode, false, modifiers);
             for (int i = mods.length - 1; i >= 0; i--) {
                 if ((modifiers & mods[i][0]) != 0) keyEvent(mods[i][1], false, 0);
