@@ -8,7 +8,7 @@
 
 | 路线 | 结论 |
 |---|---|
-| **Go 单 exe + 外置 ffmpeg（选定）** | 无 cgo，Mac/Linux 一行交叉编译 Windows exe（Codemagic Mac 免费实例也能编）；用户本地有编译环境更可直接编。捕获/编码交给成熟的 ffmpeg，自己只写协议与调度，代码量最小、最稳。 |
+| **Go 单 exe 内嵌 ffmpeg（选定）** | 无 cgo，Mac/Linux 一行交叉编译 Windows exe（Codemagic Mac 免费实例也能编）；用户本地有编译环境更可直接编。捕获/编码交给成熟的 ffmpeg，自己只写协议与调度，代码量最小、最稳。 |
 | Python + PyInstaller 打包 | 打包体积大、杀软误报率高、捕获编码仍要靠 ffmpeg 或重型库，不划算。仅麦克风写虚拟声卡借 Python+pyaudio 小脚本（见下）。 |
 | C++/Rust 原生 DXGI+编码器 SDK | 延迟最优但开发量数倍、交叉编译麻烦，现阶段不值。 |
 
@@ -35,11 +35,7 @@ set GOOS=windows& set GOARCH=amd64& go build -o miracle-host.exe .
 
 ## 运行（傻瓜式）
 
-1. 把 `ffmpeg.exe` 放到 `miracle-host.exe` 同目录（或装入 PATH）。
-   下载：gyan.dev 的 ffmpeg release essentials 构建即可，需含
-   ddagrab/gdigrab 捕获与 h264_nvenc/h264_amf/h264_qsv/libx264/libopus。
-   注意 ffmpeg 构建的许可证（LGPL/GPL 视构建而定），自用下载没问题，
-   对外分发前先确认所用构建的许可义务。
+1. ffmpeg 已内嵌在 `miracle-host.exe` 里，首次运行自动释放 `ffmpeg.exe` 与 `FFMPEG-LICENSE.txt` 到同目录，双击即用，无需手动下载。内嵌不可用时程序会自动下载 gyan.dev essentials 构建兜底。ffmpeg 为 GPLv3 构建（gyan.dev），以独立子进程调用，许可证随程序释放。
 2. 双击 `miracle-host.exe`。首次运行 Windows 防火墙弹窗，勾「专用网络」允许；
    没弹窗或连不上时手动放行：入站 TCP 47990、UDP 47991/47992/47995。
 3. 控制台显示本机 IP 与 6 位配对码；手机端填 IP + 配对码连接。

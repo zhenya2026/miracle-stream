@@ -6,16 +6,19 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +53,63 @@ type Config struct {
 	MaxUploadBytes int64  `json:"max_upload_bytes"`
 	DryRunPower    bool   `json:"dry_run_power"`
 	GamepadMode    string `json:"gamepad_mode"` // auto|vigem|keyboard
+}
+
+// setupLogging 把日志同时写到控制台和 exe 同目录 miracle-host.log，
+// 双击闪退时也能事后看日志定位。
+func setupLogging() string {
+	logPath := filepath.Join(exeDir(), "miracle-host.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		// 同目录不可写（如放在只读位置）时退到临时目录
+		logPath = filepath.Join(os.TempDir(), "miracle-host.log")
+		f, err = os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return ""
+		}
+	}
+	log.SetOutput(io.MultiWriter(os.Stdout, f))
+	return logPath
+}
+
+// waitKey 启动失败时停住窗口等用户按键，避免双击一闪而过看不到原因。
+// 设置环境变量 MIRACLE_HOST_NO_PAUSE=1 可跳过（自动化/服务方式运行）。
+func waitKey() {
+	if os.Getenv("MIRACLE_HOST_NO_PAUSE") == "1" {
+		return
+	}
+	fmt.Println()
+	fmt.Print("按回车键关闭窗口……")
+	_, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil {
+		// stdin 不是终端（无输入）时至少停留一会儿让用户看清
+		time.Sleep(15 * time.Second)
+	}
+}
+
+// fatalPause 打印中文错误原因、写日志、等按键后再退出，绝不闪退。
+func fatalPause(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	fmt.Println("==============================================")
+	fmt.Println(" 奇迹串流主机启动失败")
+	fmt.Println(" 原因：" + msg)
+	fmt.Println(" 详细日志见同目录 miracle-host.log")
+	fmt.Println("==============================================")
+	log.Printf("启动失败：%s", msg)
+	waitKey()
+	os.Exit(1)
+}
+
+// safeGo 启动带 panic recover 的 goroutine，单个子系统崩溃不拖垮整个程序。
+func safeGo(name string, fn func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("%s 发生异常（已恢复，程序继续运行）：%v\n%s", name, r, debug.Stack())
+			}
+		}()
+		fn()
+	}()
 }
 
 func exeDir() string {
@@ -234,7 +294,23 @@ func localIPv4s() []string {
 }
 
 func main() {
-	log.SetFlags(log.Ltime)
+	log.SetFlags(log.LstdFlags)
+	logPath := setupLogging()
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Println("==============================================")
+			fmt.Println(" 奇迹串流主机发生异常")
+			fmt.Printf(" 原因：%v\n", r)
+			fmt.Println(" 详细日志见同目录 miracle-host.log，请把该文件发给开发者定位")
+			fmt.Println("==============================================")
+			log.Printf("panic 已捕获：%v\n%s", r, debug.Stack())
+			waitKey()
+			os.Exit(1)
+		}
+	}()
+	if logPath != "" {
+		log.Printf("奇迹串流主机启动，日志文件：%s", logPath)
+	}
 	cfgFlag := flag.String("config", "", "配置文件路径（默认 exe 同目录 miracle-host.json）")
 	encoderFlag := flag.String("encoder", "", "编码器 auto|h264_nvenc|h264_amf|h264_qsv|libx264")
 	captureFlag := flag.String("capture", "", "捕获 auto|ddagrab|gdigrab|testsrc")
@@ -283,24 +359,24 @@ func main() {
 		conn, err := net.ListenUDP("udp",
 			&net.UDPAddr{IP: net.ParseIP(cfg.Host), Port: m.port})
 		if err != nil {
-			log.Fatalf("%s UDP 端口 %d 监听失败：%v", m.kind, m.port, err)
+			fatalPause("%s UDP 端口 %d 被占用或无法监听（%v）。多半是主机程序已经在运行，请先关闭旧窗口；或修改 miracle-host.json 中的端口后重试", m.kind, m.port, err)
 		}
 		*m.dst = conn
-		go h.mediaReadLoop(conn, m.kind)
+		safeGo(m.kind+"媒体接收", func() { h.mediaReadLoop(conn, m.kind) })
 	}
 
 	// TCP 控制口
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Host, cfg.ControlPort))
 	if err != nil {
-		log.Fatalf("控制 TCP 端口 %d 监听失败：%v", cfg.ControlPort, err)
+		fatalPause("控制 TCP 端口 %d 被占用或无法监听（%v）。多半是主机程序已经在运行，请先关闭旧窗口；或修改 miracle-host.json 中的 control_port 后重试", cfg.ControlPort, err)
 	}
-	go h.acceptLoop(ln)
+	safeGo("控制连接", func() { h.acceptLoop(ln) })
 
-	go h.discoveryLoop()
-	go h.serveWeb()
+	safeGo("局域网发现", h.discoveryLoop)
+	safeGo("Web管理界面", h.serveWeb)
 
 	pin, expiry := h.currentPIN()
-	ffmpeg := findFFmpeg(cfg)
+	ffmpeg := ensureFFmpeg(cfg)
 	fmt.Println("==============================================")
 	fmt.Println(" 奇迹串流 · 主机程序已启动（关闭窗口即停止运行）")
 	fmt.Printf(" 本机 IP：%s\n", strings.Join(localIPv4s(), " / "))
@@ -311,8 +387,9 @@ func main() {
 	fmt.Printf(" Web 管理界面：http://127.0.0.1:%d/（仅限本机访问）\n", cfg.WebPort)
 	fmt.Printf(" 文件传输目录：%s\n", cfg.ShareDir)
 	if ffmpeg == "" {
-		fmt.Println(" 警告：未检测到 ffmpeg，串流功能不可用（文件传输、剪贴板与电源管理不受影响）。")
-		fmt.Println(" 请将 ffmpeg.exe 置于本程序所在目录，或将其加入系统 PATH，详见 README.md")
+		fmt.Println(" 警告：ffmpeg 不可用，串流画面暂不可用（程序保持运行，文件传输、剪贴板与电源管理不受影响）。")
+		fmt.Printf(" 请检查网络后重启本程序自动重试，或手动下载 %s 解压后把 bin\\ffmpeg.exe 放到：%s\n", ffmpegDownloadURL, exeDir())
+		log.Printf("未检测到 ffmpeg，已提示放置位置：%s", exeDir())
 	} else {
 		fmt.Printf(" ffmpeg：%s\n", ffmpeg)
 		fmt.Printf(" 编码器策略：%s（自动探测 NVENC/AMF/QSV，libx264 作为后备）\n", cfg.Encoder)

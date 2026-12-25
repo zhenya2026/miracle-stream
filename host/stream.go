@@ -100,22 +100,63 @@ func NewStreamManager(h *Host) *StreamManager {
 	return &StreamManager{h: h}
 }
 
+// findFFmpeg 依次搜索：配置指定路径、exe 同目录、当前目录、系统 PATH、
+// 常见安装位置（C:\\ffmpeg、Program Files、Scoop、Chocolatey、winget 包目录等）。
 func findFFmpeg(cfg Config) string {
-	if cfg.FFmpegPath != "" {
-		if _, err := os.Stat(cfg.FFmpegPath); err == nil {
-			return cfg.FFmpegPath
-		}
-	}
 	name := "ffmpeg"
 	if runtime.GOOS == "windows" {
 		name = "ffmpeg.exe"
 	}
-	local := filepath.Join(exeDir(), name)
-	if _, err := os.Stat(local); err == nil {
-		return local
+	var candidates []string
+	if cfg.FFmpegPath != "" {
+		candidates = append(candidates, cfg.FFmpegPath)
+	}
+	candidates = append(candidates, filepath.Join(exeDir(), name))
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, name))
 	}
 	if p, err := exec.LookPath("ffmpeg"); err == nil {
-		return p
+		candidates = append(candidates, p)
+	}
+	if runtime.GOOS == "windows" {
+		dirs := []string{
+			`C:\ffmpeg\bin`, `D:\ffmpeg\bin`, `C:\ffmpeg`, `D:\ffmpeg`,
+			`C:\ProgramData\chocolatey\bin`,
+		}
+		for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE"} {
+			if v := os.Getenv(env); v != "" {
+				dirs = append(dirs,
+					filepath.Join(v, "ffmpeg", "bin"),
+					filepath.Join(v, "ffmpeg"),
+				)
+			}
+		}
+		if v := os.Getenv("USERPROFILE"); v != "" {
+			dirs = append(dirs, filepath.Join(v, "scoop", "shims"))
+		}
+		for _, d := range dirs {
+			candidates = append(candidates, filepath.Join(d, name))
+		}
+		// winget 安装的 ffmpeg 在 Packages 子目录里，层级不固定，通配查找
+		if v := os.Getenv("LOCALAPPDATA"); v != "" {
+			for _, pattern := range []string{
+				filepath.Join(v, "Microsoft", "WinGet", "Packages", "*", "bin", name),
+				filepath.Join(v, "Microsoft", "WinGet", "Packages", "*", name),
+				filepath.Join(v, "Microsoft", "WinGet", "Links", name),
+			} {
+				if hits, err := filepath.Glob(pattern); err == nil {
+					candidates = append(candidates, hits...)
+				}
+			}
+		}
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
 	}
 	return ""
 }

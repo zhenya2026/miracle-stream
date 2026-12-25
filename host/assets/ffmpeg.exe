@@ -1,0 +1,6 @@
+PLACEHOLDER - not a real ffmpeg binary.
+The build (Codemagic / build-windows scripts) downloads the official
+gyan.dev ffmpeg-release-essentials Windows build and replaces this file
+with bin/ffmpeg.exe before compiling, so the real ffmpeg is embedded
+into miracle-host.exe via go:embed and extracted on first run.
+If this placeholder is embedded, the host downloads ffmpeg at runtime.

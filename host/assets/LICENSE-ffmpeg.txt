@@ -1,0 +1,19 @@
+FFmpeg license notice
+=====================
+
+This program bundles / downloads FFmpeg (Windows build from gyan.dev,
+ffmpeg-release-essentials), which is licensed under the GNU General
+Public License version 3 (GPLv3) because it includes GPL components
+such as libx264. FFmpeg is invoked as a separate subprocess; it is not
+linked into this program.
+
+The full GPLv3 text is available at:
+https://www.gnu.org/licenses/gpl-3.0.txt
+
+FFmpeg source code and build information:
+https://ffmpeg.org/download.html
+https://www.gyan.dev/ffmpeg/builds/
+
+When the embedded build is used, the LICENSE file shipped inside the
+ffmpeg zip is extracted alongside ffmpeg.exe as FFMPEG-LICENSE.txt
+(replacing this notice if present in the build).

@@ -91,6 +91,26 @@ workflows:
             fi
           fi
           go version
+          # 下载 ffmpeg Windows 构建并内嵌进 exe（用户双击即用，零下载等待）
+          curl -fsSL -o /tmp/ffmpeg.zip "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          curl -fsSL -o /tmp/ffmpeg.zip.sha256 "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256" || true
+          if [ -s /tmp/ffmpeg.zip.sha256 ]; then
+            EXPECTED=$(awk '{print $1}' /tmp/ffmpeg.zip.sha256)
+            ACTUAL=$(shasum -a 256 /tmp/ffmpeg.zip | awk '{print $1}')
+            echo "ffmpeg zip sha256 期望 $EXPECTED 实际 $ACTUAL"
+            [ "$EXPECTED" = "$ACTUAL" ] || { echo "ffmpeg 下载包校验失败"; exit 1; }
+          fi
+          rm -rf /tmp/ffmpeg-extract && mkdir -p /tmp/ffmpeg-extract
+          unzip -q -o /tmp/ffmpeg.zip -d /tmp/ffmpeg-extract
+          FFMPEG_EXE=$(find /tmp/ffmpeg-extract -path '*/bin/ffmpeg.exe' | head -n 1)
+          test -n "$FFMPEG_EXE"
+          mkdir -p host/assets
+          cp "$FFMPEG_EXE" host/assets/ffmpeg.exe
+          LICENSE_FILE=$(find /tmp/ffmpeg-extract -maxdepth 2 -iname 'LICENSE*' | head -n 1)
+          if [ -n "$LICENSE_FILE" ]; then cp "$LICENSE_FILE" host/assets/LICENSE-ffmpeg.txt; fi
+          FFMPEG_SIZE=$(wc -c < host/assets/ffmpeg.exe | tr -d ' ')
+          echo "内嵌 ffmpeg.exe 大小: $FFMPEG_SIZE 字节"
+          [ "$FFMPEG_SIZE" -gt 52428800 ] || { echo "ffmpeg.exe 异常小，构建不可信"; exit 1; }
           cd host
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o ../miracle-host.exe .
           cd ..

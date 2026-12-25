@@ -9,3 +9,7 @@ ViGEmClient.dll
 MiracleStreamFiles/
 *.pcm
 *.part
+# 构建时下载的真实 ffmpeg（约90MB）不入库，仓库只留占位文本
+assets/ffmpeg.exe
+miracle-host.log
+FFMPEG-LICENSE.txt
