@@ -37,6 +37,10 @@ import java.util.Map;
  *   PS：△○✕□（△上○右✕下□左）、L1/R1、L2/R2、Share/Options、对称双摇杆；
  *   Switch：ABXY 位置互换（A右B下X上Y左）、L/R、ZL/ZR、-/+、非对称摇杆。
  * 皮肤只改命名/配色/默认布局，按键位掩码不变（A 键永远发 BTN_A 等）。
+ *
+ * 按游戏自动切布局：电脑端上报前台进程，手机记住每个游戏的皮肤与键位位置
+ * （在该游戏里切皮肤/拖键位即记录），下次进该游戏自动切换；
+ * 没记录的游戏用默认皮肤与默认布局，桌面/系统进程按默认处理。
  */
 final class GamepadOverlay extends View {
     interface Listener {
@@ -61,6 +65,7 @@ final class GamepadOverlay extends View {
     private int skin = SKIN_XBOX;
 
     // 外观设置（保存）：按钮颜色（0=跟随皮肤）、透明度 0.2..1、立体深度 0..1
+    private String currentGame; // 当前前台游戏进程名（小写），null=默认档案
     private int btnColor;
     private float btnAlpha = 1f;
     private float btnDepth = 0.5f;
@@ -226,11 +231,65 @@ final class GamepadOverlay extends View {
         if (newSkin < SKIN_XBOX || newSkin > SKIN_SWITCH || newSkin == skin) return;
         saveLayout(); // 先存当前皮肤布局
         skin = newSkin;
-        prefs.edit().putInt("skin", skin).apply();
+        if (currentGame != null) {
+            // 在游戏里切皮肤 = 记住这个游戏用这套布局
+            prefs.edit().putInt("game_skin_" + currentGame, skin).apply();
+        } else {
+            prefs.edit().putInt("skin", skin).apply();
+        }
         applySkinDefaults();
         loadLayout();
         resetState();
         invalidate();
+    }
+
+    String currentGame() {
+        return currentGame;
+    }
+
+    private static boolean isDesktopProcess(String process) {
+        if (process == null || process.isEmpty()) return true;
+        switch (process) {
+            case "explorer.exe":
+            case "searchhost.exe":
+            case "startmenuexperiencehost.exe":
+            case "shellexperiencehost.exe":
+            case "textinputhost.exe":
+            case "lockapp.exe":
+            case "miracle-host.exe":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 前台游戏变化时调用。返回 true 表示布局发生了切换（界面可提示）。
+     * 有记录的游戏切到它记住的皮肤+键位位置；没记录/桌面用默认。
+     */
+    boolean applyGameProfile(String process) {
+        String game = isDesktopProcess(process) ? null
+                : process.trim().toLowerCase(java.util.Locale.US);
+        if (game == null ? currentGame == null : game.equals(currentGame)) {
+            return false;
+        }
+        saveLayout(); // 先存离开的档案
+        currentGame = game;
+        int targetSkin;
+        if (game != null && prefs.contains("game_skin_" + game)) {
+            targetSkin = prefs.getInt("game_skin_" + game, SKIN_XBOX);
+        } else {
+            targetSkin = prefs.getInt("skin", SKIN_XBOX);
+        }
+        if (targetSkin < SKIN_XBOX || targetSkin > SKIN_SWITCH) {
+            targetSkin = SKIN_XBOX;
+        }
+        skin = targetSkin;
+        applySkinDefaults();
+        loadLayout(); // 游戏档案有自己的键位位置，没有则用该皮肤默认位置
+        resetState();
+        invalidate();
+        return true;
     }
 
     private Control byId(String id) {
@@ -328,7 +387,12 @@ final class GamepadOverlay extends View {
     }
 
     private String layoutKey(String axis, Control c) {
-        // Xbox 沿用旧键（已有拖拽布局不丢），PS/Switch 各自一套
+        if (currentGame != null) {
+            // 每游戏一套键位位置（按进程名哈希防特殊字符）
+            return axis + "_g" + Integer.toHexString(currentGame.hashCode())
+                    + "_" + SKIN_KEYS[skin] + "_" + c.id;
+        }
+        // 默认档案：Xbox 沿用旧键（已有拖拽布局不丢），PS/Switch 各自一套
         return skin == SKIN_XBOX ? axis + "_" + c.id
                 : axis + "_" + SKIN_KEYS[skin] + "_" + c.id;
     }
@@ -593,7 +657,9 @@ final class GamepadOverlay extends View {
             paint.setColor(Color.WHITE);
             paint.setTextSize(h * 0.032f);
             paint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText(skinName() + " 皮肤 · 拖动按键改位置，松手自动保存", w / 2f, h * 0.065f, paint);
+            canvas.drawText(skinName() + " 皮肤"
+                    + (currentGame != null ? " · " + currentGame : "")
+                    + " · 拖动按键改位置，松手自动保存", w / 2f, h * 0.065f, paint);
         }
 
         for (Control c : controls) {

@@ -18,18 +18,22 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 const maxLineBytes = 4 << 20 // 单行 JSON 上限（剪贴板文本）
 
 type connHandler struct {
-	h      *Host
-	conn   net.Conn
-	peer   string
-	peerIP string
-	reader *bufio.Reader
-	writer *bufio.Writer
+	h        *Host
+	conn     net.Conn
+	peer     string
+	peerIP   string
+	reader   *bufio.Reader
+	writer   *bufio.Writer
+	sendMu   sync.Mutex
+	done     chan struct{}
+	watching bool
 }
 
 func (h *Host) acceptLoop(ln net.Listener) {
@@ -50,8 +54,9 @@ func (h *Host) handleConn(conn net.Conn) {
 	peerIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	c := &connHandler{h: h, conn: conn, peer: conn.RemoteAddr().String(),
 		peerIP: peerIP, reader: bufio.NewReaderSize(conn, 64*1024),
-		writer: bufio.NewWriterSize(conn, 64*1024)}
+		writer: bufio.NewWriterSize(conn, 64*1024), done: make(chan struct{})}
 	defer func() {
+		close(c.done)
 		// 推流的归属连接断开 = 手机走了，停流并释放键鼠
 		if h.stream.ownerIs(conn) {
 			h.stream.Stop("手机控制连接断开")
@@ -81,9 +86,36 @@ func (s *StreamManager) ownerIs(conn net.Conn) bool {
 
 func (c *connHandler) send(obj map[string]any) {
 	data, _ := json.Marshal(obj)
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	c.writer.Write(data)
 	c.writer.WriteByte('\n')
 	c.writer.Flush()
+}
+
+// watchForeground 每秒查前台窗口，进程变化时上报手机端
+// （手机按游戏自动切手柄布局）。连接断开自动停。
+func (c *connHandler) watchForeground() {
+	if c.watching {
+		return
+	}
+	c.watching = true
+	go func() {
+		last := "\x00"
+		for {
+			process, title := foregroundWindow()
+			if process != last {
+				last = process
+				c.send(map[string]any{"type": "foreground",
+					"process": process, "title": title})
+			}
+			select {
+			case <-c.done:
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}()
 }
 
 func (c *connHandler) sendErr(code, message string) {
@@ -205,6 +237,9 @@ func (c *connHandler) dispatch(msg map[string]any) bool {
 		c.send(map[string]any{"type": "stream_ended", "reason": "已停止"})
 	case "request_idr":
 		h.stream.RequestIDR()
+	case "watch_foreground":
+		// 手机订阅前台窗口变化（按游戏自动切手柄布局）
+		c.watchForeground()
 	case "bye":
 		return false
 	case "mouse_move_rel", "mouse_move_abs", "mouse_button", "mouse_scroll",

@@ -245,6 +245,8 @@ final class StreamSession implements StreamControl {
         tickThread.setDaemon(true);
         tickThread.start();
         lastPingMs = System.currentTimeMillis();
+        // 订阅电脑前台窗口变化：按游戏自动切手柄布局（消息转交 ControlListener）
+        send(Protocol.MSG_WATCH_FOREGROUND);
         callback.onStatus("等待第一帧画面…");
         requestIdrThrottled();
     }

@@ -127,3 +127,14 @@
   `{"magic":"MIRACLE_STREAM","version":1,"name":主机名,"ips":[...],
     "control_port":47990,"video_port":47991,"audio_port":47992}`
 - 电脑每 3 秒向 255.255.255.255:47995 广播同一 JSON，手机被动监听亦可。
+
+## 前台窗口上报（按游戏自动切手柄布局）
+
+```
+手机→电脑 {"type":"watch_foreground"}
+电脑→手机 {"type":"foreground","process":"eldenring.exe","title":"ELDEN RING"}
+```
+
+手机订阅后电脑每秒查前台窗口，进程变化时上报（订阅后立即报一次当前值）。
+手机端记住每个进程对应的手柄皮肤与键位位置，下次进该游戏自动切换；
+没记录的游戏用默认布局。桌面/系统进程手机端按默认处理。

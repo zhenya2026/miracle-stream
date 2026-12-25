@@ -135,6 +135,8 @@ final class Protocol {
     static final String MSG_KEY = "key";
     static final String MSG_TEXT = "text";
     static final String MSG_GAMEPAD = "gamepad";
+    static final String MSG_WATCH_FOREGROUND = "watch_foreground";
+    static final String MSG_FOREGROUND = "foreground";
 
     // ---- TCP 消息 type（小助手原有，独立连接或同连接小命令） ----
     static final String MSG_LIST_FILES = "list_files";

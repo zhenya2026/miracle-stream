@@ -335,8 +335,10 @@ public class StreamActivity extends Activity {
             gamepadOverlay.setSkin(next);
             skinButton.setText("手柄皮肤:" + gamepadOverlay.skinName());
             setInputMode(MODE_GAMEPAD);
-            Toast.makeText(this, "已切 " + gamepadOverlay.skinName()
-                    + " 皮肤（键位可拖拽自定义，各皮肤分别保存）",
+            Toast.makeText(this, "已切 " + gamepadOverlay.skinName() + " 皮肤"
+                    + (gamepadOverlay.currentGame() != null
+                            ? "（已记住，下次进这个游戏自动切）"
+                            : "（键位可拖拽自定义，各皮肤分别保存）"),
                     Toast.LENGTH_SHORT).show();
             appendLog("手柄皮肤=" + gamepadOverlay.skinName());
             pokeMenu();
@@ -589,6 +591,31 @@ public class StreamActivity extends Activity {
                 : new StreamSession(host, effectiveSessionUrl, WIDTH, HEIGHT,
                         this::appendLog, callback, fps, bitrate);
 
+        if (session instanceof StreamSession) {
+            // 电脑上报前台游戏 -> 按游戏自动切手柄布局（皮肤+键位位置）
+            ((StreamSession) session).setControlListener(msg -> {
+                if (!Protocol.MSG_FOREGROUND.equals(msg.optString("type"))) return;
+                String process = msg.optString("process", "");
+                String title = msg.optString("title", "");
+                runOnUiThread(() -> {
+                    if (gamepadOverlay.applyGameProfile(process)) {
+                        if (skinButton != null) {
+                            skinButton.setText("手柄皮肤:"
+                                    + gamepadOverlay.skinName());
+                        }
+                        String label = title.isEmpty() ? process : title;
+                        appendLog("前台游戏 " + process + "（" + label
+                                + "），手柄布局切到 "
+                                + gamepadOverlay.skinName());
+                        if (inputMode == MODE_GAMEPAD) {
+                            Toast.makeText(this, label + " · 手柄布局 "
+                                    + gamepadOverlay.skinName(),
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
+            });
+        }
         session.setMuted(!gsMode && muted); // 星核声音开关不可用，别让存档静音把声音关死
         sessionStarted = true;
         lastStatsMs = System.currentTimeMillis();
