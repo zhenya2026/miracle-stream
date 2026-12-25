@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -168,7 +167,7 @@ func windowsPortOwners(ports []int) map[int][]int {
 	for _, p := range ports {
 		want[p] = true
 	}
-	out, err := exec.Command("netstat", "-ano").Output()
+	out, err := hiddenCommand("netstat", "-ano").Output()
 	if err != nil {
 		log.Printf("netstat 查询端口占用失败：%v", err)
 		return nil
@@ -213,11 +212,11 @@ func processInfo(pid int) string {
 		"[Console]::OutputEncoding=[Text.Encoding]::UTF8; "+
 			"$p=Get-CimInstance Win32_Process -Filter 'ProcessId=%d'; "+
 			"if($p){$p.Name+' | '+$p.ExecutablePath+' | '+$p.CommandLine}", pid)
-	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+	out, err := hiddenCommand("powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script).Output()
 	if err == nil && len(strings.TrimSpace(string(out))) > 0 {
 		return strings.TrimSpace(string(out))
 	}
-	out, err = exec.Command("tasklist", "/FI", "PID eq "+strconv.Itoa(pid), "/FO", "CSV", "/NH").Output()
+	out, err = hiddenCommand("tasklist", "/FI", "PID eq "+strconv.Itoa(pid), "/FO", "CSV", "/NH").Output()
 	if err == nil {
 		return strings.TrimSpace(string(out))
 	}
@@ -243,7 +242,7 @@ func looksLikeHost(info string) bool {
 func killProcess(pid int) bool {
 	if runtime.GOOS == "windows" {
 		// /T 连进程树一起结束（旧实例拉起的 ffmpeg 子进程一并清理）
-		return exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run() == nil
+		return hiddenCommand("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run() == nil
 	}
 	p, err := os.FindProcess(pid)
 	if err != nil {

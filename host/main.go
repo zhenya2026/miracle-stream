@@ -401,7 +401,7 @@ func main() {
 	pin, expiry := h.currentPIN()
 	ffmpeg := ensureFFmpeg(cfg)
 	fmt.Println("==============================================")
-	fmt.Println(" 奇迹串流 · 主机程序已启动（关闭窗口即停止运行）")
+	fmt.Println(" 奇迹串流 · 主机程序已启动（任务栏托盘常驻，无终端窗口）")
 	fmt.Printf(" 本机 IP：%s\n", strings.Join(localIPv4s(), " / "))
 	fmt.Printf(" 配对码：%s（有效期至 %s，请在手机端输入）\n", pin, expiry.Format("15:04"))
 	fmt.Printf(" 持久访问令牌：%s\n", cfg.Token)
@@ -420,7 +420,7 @@ func main() {
 	fmt.Printf(" 系统：%s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Println("==============================================")
 
-	// 托盘常驻：无终端窗口，右键菜单（状态页/配对码/退出），双击打开状态页。
+	// 托盘常驻：无终端窗口，右键菜单（状态页/连接码/开机自启/退出），双击打开状态页。
 	// 非 Windows 或托盘失败时退化为阻塞常驻。
 	runTray(h)
 }

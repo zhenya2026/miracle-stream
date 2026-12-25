@@ -22,7 +22,7 @@ import (
 func clipboardGet() (string, error) {
 	switch runtime.GOOS {
 	case "windows":
-		out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive",
+		out, err := hiddenCommand("powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
 			"-Command",
 			"[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw").Output()
 		if err != nil {
@@ -30,7 +30,7 @@ func clipboardGet() (string, error) {
 		}
 		return string(out), nil
 	case "darwin":
-		out, err := exec.Command("pbpaste").Output()
+		out, err := hiddenCommand("pbpaste").Output()
 		if err != nil {
 			return "", fmt.Errorf("读剪贴板失败：%v", err)
 		}
@@ -41,7 +41,7 @@ func clipboardGet() (string, error) {
 			{"xclip", "-selection", "clipboard", "-o"},
 			{"xsel", "--clipboard", "--output"},
 		} {
-			if out, err := exec.Command(cmd[0], cmd[1:]...).Output(); err == nil {
+			if out, err := hiddenCommand(cmd[0], cmd[1:]...).Output(); err == nil {
 				return string(out), nil
 			}
 		}
@@ -51,13 +51,13 @@ func clipboardGet() (string, error) {
 
 func clipboardSet(text string) error {
 	run := func(name string, args ...string) error {
-		cmd := exec.Command(name, args...)
+		cmd := hiddenCommand(name, args...)
 		cmd.Stdin = strings.NewReader(text)
 		return cmd.Run()
 	}
 	switch runtime.GOOS {
 	case "windows":
-		if err := run("powershell", "-NoProfile", "-NonInteractive",
+		if err := run("powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
 			"-Command", "$t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t"); err != nil {
 			return fmt.Errorf("写电脑剪贴板失败：%v", err)
 		}
@@ -104,7 +104,7 @@ func powerAction(action string, delaySeconds int, dryRun bool) error {
 		flag = "/r"
 	}
 	// 不带 /f：给未保存程序留拦截机会；电脑上 shutdown /a 可取消
-	cmd := exec.Command("shutdown", flag, "/t", fmt.Sprint(delay))
+	cmd := hiddenCommand("shutdown", flag, "/t", fmt.Sprint(delay))
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("下达电源命令失败：%v", err)
 	}
@@ -205,7 +205,7 @@ func openMicSink(cfg Config, sampleRate, channels, bits int) (micSink, string, e
 	if err := os.WriteFile(script, []byte(micSinkPy), 0o644); err != nil {
 		return nil, "", fmt.Errorf("写麦克风脚本失败：%v", err)
 	}
-	cmd := exec.Command(cfg.MicPython, script,
+	cmd := hiddenCommand(cfg.MicPython, script,
 		fmt.Sprint(sampleRate), fmt.Sprint(channels), cfg.MicDevice)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

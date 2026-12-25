@@ -23,7 +23,7 @@
 :: Windows 本地（装 Go 后）
 build-windows.bat
 :: 或手动
-set GOOS=windows& set GOARCH=amd64& go build -o miracle-host.exe .
+set GOOS=windows& set GOARCH=amd64& go build -trimpath -ldflags="-s -w -H windowsgui" -o miracle-host.exe .
 ```
 
 ```bash
@@ -36,12 +36,15 @@ set GOOS=windows& set GOARCH=amd64& go build -o miracle-host.exe .
 ## 运行（傻瓜式）
 
 1. ffmpeg 已内嵌在 `miracle-host.exe` 里，首次运行自动释放 `ffmpeg.exe` 与 `FFMPEG-LICENSE.txt` 到同目录，双击即用，无需手动下载。内嵌不可用时程序会自动下载 gyan.dev essentials 构建兜底。ffmpeg 为 GPLv3 构建（gyan.dev），以独立子进程调用，许可证随程序释放。
-2. 双击 `miracle-host.exe`。首次运行 Windows 防火墙弹窗，勾「专用网络」允许；
-   没弹窗或连不上时手动放行：入站 TCP 48990、UDP 48991/48992/48995。
-3. 控制台显示本机 IP 与 6 位配对码；手机端填 IP + 配对码连接。
-   本机浏览器开 http://127.0.0.1:48996/ 也能看配对码与状态（仅本机）。
-4. 关窗口即停止。开机自启：把 exe 快捷方式放进
-   `Win+R` → `shell:startup` 文件夹（ffmpeg.exe 保持同目录）。
+2. 双击 `miracle-host.exe`，全程不显示终端窗口，只在任务栏托盘区出现小图标。
+   首次运行 Windows 防火墙弹窗，勾「专用网络」允许；没弹窗或连不上时手动放行：
+   入站 TCP 48990、UDP 48991/48992/48995。
+3. 右键托盘图标，菜单直接显示 6 位连接码及有效期；点连接码可看本机 IP 详情，
+   也可打开状态页。手机端点这台计算机并输入连接码即可（配对一次后免输）。
+   本机浏览器开 http://127.0.0.1:48996/ 也能看连接码与状态（仅本机）。
+4. 托盘右键菜单可勾选「开机自启」，写入当前用户 Run 注册表项，登录 Windows 后
+   自动托盘常驻且不弹终端；再次点击可关闭。退出也从托盘菜单操作。
+   ffmpeg、PowerShell、netstat/tasklist/taskkill 等子进程均以隐藏窗口方式启动。
 
 ## 配置（miracle-host.json，首次运行自动生成）
 

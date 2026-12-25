@@ -202,7 +202,7 @@ func (s *StreamManager) probeEncoder(ffmpeg string) (string, error) {
 			order = append([]string{want}, rest...)
 		}
 		available := map[string]bool{}
-		if out, err := exec.Command(ffmpeg, "-hide_banner", "-encoders").Output(); err == nil {
+		if out, err := hiddenCommand(ffmpeg, "-hide_banner", "-encoders").Output(); err == nil {
 			for _, e := range order {
 				if bytes.Contains(out, []byte(" "+e+" ")) {
 					available[e] = true
@@ -222,7 +222,7 @@ func (s *StreamManager) probeEncoder(ffmpeg string) (string, error) {
 				"-frames:v", "5", "-vf", "format=nv12"}
 			args = append(args, encoderArgs(enc, testParams)...)
 			args = append(args, "-f", "null", "-")
-			out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
+			out, err := hiddenCommandContext(ctx, ffmpeg, args...).CombinedOutput()
 			cancel()
 			if err == nil {
 				s.probeResult = enc
@@ -277,7 +277,7 @@ func detectAudioDevice(ffmpeg string, cfg Config) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, ffmpeg, "-hide_banner",
+	out, _ := hiddenCommandContext(ctx, ffmpeg, "-hide_banner",
 		"-list_devices", "true", "-f", "dshow", "-i", "dummy").CombinedOutput()
 	text := string(out)
 	known := []string{"virtual-audio-capturer", "CABLE Output", "Stereo Mix",
@@ -407,7 +407,7 @@ func (s *StreamManager) runVideoOnce(ctx context.Context, ffmpeg, enc, capture s
 	args = append(args, "-r", fmt.Sprint(p.FPS), "-an")
 	args = append(args, encoderArgs(enc, p)...)
 	args = append(args, "-f", "h264", "pipe:1")
-	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	cmd := hiddenCommandContext(ctx, ffmpeg, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -464,7 +464,7 @@ func (s *StreamManager) startAudio(ctx context.Context, ffmpeg, capture string, 
 		"-ar", "48000", "-ac", "2",
 		"-frame_duration", fmt.Sprint(p.AudioFrameMs),
 		"-application", "lowdelay", "-f", "ogg", "pipe:1")
-	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	cmd := hiddenCommandContext(ctx, ffmpeg, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "音频启动失败：" + err.Error()

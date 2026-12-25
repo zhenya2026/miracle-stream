@@ -3,8 +3,8 @@
 package main
 
 // Windows 任务栏托盘常驻：纯 syscall 实现（无 cgo），配合 -H windowsgui
-// 构建后双击无终端窗口。右键菜单：打开状态页 / 查看配对码 / 退出；
-// 双击图标打开状态页。-console 参数可临时调出控制台看日志。
+// 构建后双击无终端窗口。右键菜单直接显示连接码，并提供打开状态页、
+// 开机自启开关与退出；双击图标打开状态页。-console 仅供开发调试。
 
 import (
 	"fmt"
@@ -16,7 +16,8 @@ import (
 )
 
 var (
-	shell32 = syscall.NewLazyDLL("shell32.dll")
+	shell32  = syscall.NewLazyDLL("shell32.dll")
+	advapi32 = syscall.NewLazyDLL("advapi32.dll")
 
 	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
 	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
@@ -37,6 +38,11 @@ var (
 	procShellExecuteW       = shell32.NewProc("ShellExecuteW")
 	procGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
 	procAllocConsole        = kernel32.NewProc("AllocConsole")
+	procRegOpenKeyExW       = advapi32.NewProc("RegOpenKeyExW")
+	procRegQueryValueExW    = advapi32.NewProc("RegQueryValueExW")
+	procRegSetValueExW      = advapi32.NewProc("RegSetValueExW")
+	procRegDeleteValueW     = advapi32.NewProc("RegDeleteValueW")
+	procRegCloseKey         = advapi32.NewProc("RegCloseKey")
 )
 
 const (
@@ -51,11 +57,20 @@ const (
 	nifIcon      = 0x00000002
 	nifTip       = 0x00000004
 	mfString     = 0x00000000
+	mfChecked    = 0x00000008
 	mfSeparator  = 0x00000800
 	tpmRightBtn  = 0x0002
 	idOpenStatus = 1001
 	idShowPIN    = 1002
-	idExit       = 1003
+	idAutoStart  = 1003
+	idExit       = 1004
+
+	hkeyCurrentUser = 0x80000001
+	keyQueryValue   = 0x0001
+	keySetValue     = 0x0002
+	regSZ           = 1
+	autoStartName   = "MiracleStreamHost"
+	autoStartSubKey = `Software\Microsoft\Windows\CurrentVersion\Run`
 )
 
 var trayHost *Host
@@ -95,10 +110,111 @@ func showPINBox() {
 		return
 	}
 	pin, expiry := trayHost.currentPIN()
-	text := fmt.Sprintf("本机 IP：%s\n配对码：%s（有效期至 %s）\n\n在手机端奇迹串流里点这台计算机，输入配对码即可（配对一次后免输）。",
+	text := fmt.Sprintf("本机 IP：%s\n连接码：%s（有效期至 %s）\n\n在手机端奇迹串流里点这台计算机，输入连接码即可（配对一次后免输）。",
 		strings.Join(localIPv4s(), " / "), pin, expiry.Format("15:04"))
 	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(text))),
-		uintptr(unsafe.Pointer(utf16Ptr("奇迹串流 · 配对码"))), 0x40) // MB_ICONINFORMATION
+		uintptr(unsafe.Pointer(utf16Ptr("奇迹串流 · 连接码"))), 0x40) // MB_ICONINFORMATION
+}
+
+// autoStartCommand 是写入当前用户 Run 注册表项的启动命令。
+// 只写 exe 的带引号绝对路径；程序本身为 windowsgui，开机启动也不会弹终端。
+func autoStartCommand() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return `"` + exe + `"`, nil
+}
+
+func openAutoStartKey(access uintptr) (uintptr, error) {
+	var key uintptr
+	r, _, _ := procRegOpenKeyExW.Call(hkeyCurrentUser,
+		uintptr(unsafe.Pointer(utf16Ptr(autoStartSubKey))), 0, access,
+		uintptr(unsafe.Pointer(&key)))
+	if r != 0 {
+		return 0, fmt.Errorf("打开开机自启注册表项失败（错误码 %d）", r)
+	}
+	return key, nil
+}
+
+// autoStartEnabled 只认指向当前 exe 的自启项。exe 换目录后旧路径
+// 不再显示为已开启，用户点一次即可更新为新版路径。
+func autoStartEnabled() bool {
+	want, err := autoStartCommand()
+	if err != nil {
+		return false
+	}
+	key, err := openAutoStartKey(keyQueryValue)
+	if err != nil {
+		return false
+	}
+	defer procRegCloseKey.Call(key)
+	var valueType uint32
+	var size uint32
+	r, _, _ := procRegQueryValueExW.Call(key,
+		uintptr(unsafe.Pointer(utf16Ptr(autoStartName))), 0,
+		uintptr(unsafe.Pointer(&valueType)), 0,
+		uintptr(unsafe.Pointer(&size)))
+	if r != 0 || size == 0 || size > 32768 {
+		return false
+	}
+	buf := make([]uint16, (size+1)/2)
+	r, _, _ = procRegQueryValueExW.Call(key,
+		uintptr(unsafe.Pointer(utf16Ptr(autoStartName))), 0,
+		uintptr(unsafe.Pointer(&valueType)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&size)))
+	if r != 0 {
+		return false
+	}
+	got := syscall.UTF16ToString(buf)
+	return strings.EqualFold(strings.TrimSpace(got), want)
+}
+
+func setAutoStart(enabled bool) error {
+	key, err := openAutoStartKey(keyQueryValue | keySetValue)
+	if err != nil {
+		return err
+	}
+	defer procRegCloseKey.Call(key)
+	if !enabled {
+		r, _, _ := procRegDeleteValueW.Call(key,
+			uintptr(unsafe.Pointer(utf16Ptr(autoStartName))))
+		if r != 0 && r != 2 { // 2=值不存在，视为已关闭
+			return fmt.Errorf("关闭开机自启失败（错误码 %d）", r)
+		}
+		return nil
+	}
+	command, err := autoStartCommand()
+	if err != nil {
+		return err
+	}
+	units, err := syscall.UTF16FromString(command)
+	if err != nil {
+		return err
+	}
+	r, _, _ := procRegSetValueExW.Call(key,
+		uintptr(unsafe.Pointer(utf16Ptr(autoStartName))), 0, regSZ,
+		uintptr(unsafe.Pointer(&units[0])), uintptr(len(units)*2))
+	if r != 0 {
+		return fmt.Errorf("开启开机自启失败（错误码 %d）", r)
+	}
+	return nil
+}
+
+func toggleAutoStart() {
+	enabled := !autoStartEnabled()
+	if err := setAutoStart(enabled); err != nil {
+		log.Printf("%v", err)
+		procMessageBoxW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(err.Error()))),
+			uintptr(unsafe.Pointer(utf16Ptr("奇迹串流 · 开机自启"))), 0x10)
+		return
+	}
+	if enabled {
+		log.Printf("已开启开机自启（托盘常驻，无终端窗口）")
+	} else {
+		log.Printf("已关闭开机自启")
+	}
 }
 
 func showTrayMenu(hwnd uintptr) {
@@ -107,8 +223,19 @@ func showTrayMenu(hwnd uintptr) {
 		return
 	}
 	defer procDestroyMenu.Call(menu)
+	pin, expiry := "", ""
+	if trayHost != nil {
+		code, until := trayHost.currentPIN()
+		pin, expiry = code, until.Format("15:04")
+	}
 	procAppendMenuW.Call(menu, mfString, idOpenStatus, uintptr(unsafe.Pointer(utf16Ptr("打开状态页"))))
-	procAppendMenuW.Call(menu, mfString, idShowPIN, uintptr(unsafe.Pointer(utf16Ptr("查看配对码"))))
+	procAppendMenuW.Call(menu, mfString, idShowPIN,
+		uintptr(unsafe.Pointer(utf16Ptr(fmt.Sprintf("连接码：%s（有效期至 %s）", pin, expiry)))))
+	autoStartFlags := uintptr(mfString)
+	if autoStartEnabled() {
+		autoStartFlags |= mfChecked
+	}
+	procAppendMenuW.Call(menu, autoStartFlags, idAutoStart, uintptr(unsafe.Pointer(utf16Ptr("开机自启"))))
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	procAppendMenuW.Call(menu, mfString, idExit, uintptr(unsafe.Pointer(utf16Ptr("退出"))))
 	var pt struct{ X, Y int32 }
@@ -134,6 +261,8 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			openStatusPage()
 		case idShowPIN:
 			showPINBox()
+		case idAutoStart:
+			toggleAutoStart()
 		case idExit:
 			removeTrayIcon()
 			log.Printf("用户从托盘菜单退出")
@@ -232,7 +361,7 @@ func runTray(h *Host) {
 		log.Printf("托盘图标添加失败，退化为无托盘常驻")
 		select {}
 	}
-	log.Printf("托盘常驻已启动（右键菜单：状态页/配对码/退出）")
+	log.Printf("托盘常驻已启动（右键菜单：状态页/连接码/开机自启/退出）")
 	var msg [48]byte
 	for {
 		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg[0])), 0, 0, 0)
