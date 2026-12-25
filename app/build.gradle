@@ -10,13 +10,31 @@ android {
         applicationId 'com.miracle.stream'
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName '0.1-probe'
+        versionCode 2
+        versionName '0.2-probe'
+    }
+
+    signingConfigs {
+        debug {
+            // 固定 debug 签名：保证每次 CI 构建签名一致，可覆盖安装。
+            // 仓库里存的是 debug.keystore.b64（文本），CI 解码为 debug.keystore；
+            // 本地构建前先 base64 -d debug.keystore.b64 > debug.keystore。
+            // 仅 debug 用途，密码为标准 android，不得用于正式发布。
+            def ks = file('../debug.keystore')
+            if (ks.exists()) {
+                storeFile ks
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+                storeType 'PKCS12'
+            }
+        }
     }
 
     buildTypes {
         debug {
             minifyEnabled false
+            signingConfig signingConfigs.debug
         }
     }
 

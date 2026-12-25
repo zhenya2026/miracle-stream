@@ -44,6 +44,13 @@ workflows:
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;34.0.0"
           echo "sdk.dir=$SDK_ROOT" > local.properties
+      - name: 解码固定 debug 签名
+        script: |
+          set -euo pipefail
+          # 固定签名保证覆盖安装不冲突；仓库只存 base64 文本
+          python3 -c "import base64;open('debug.keystore','wb').write(base64.b64decode(open('debug.keystore.b64').read()))"
+          test -s debug.keystore
+          echo "debug.keystore 已解码: $(wc -c < debug.keystore | tr -d ' ') 字节"
       - name: 编译 debug 包
         script: |
           set -euo pipefail

@@ -6,3 +6,6 @@ local.properties
 captures/
 .externalNativeBuild/
 .cxx/
+
+# 解码后的签名文件不入库，仓库只存 debug.keystore.b64
+debug.keystore

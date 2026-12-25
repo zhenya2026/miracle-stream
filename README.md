@@ -18,3 +18,7 @@ Codemagic 免费 Mac mini M2 实例，`codemagic.yaml` 工作流 `miracle-stream
 本地构建需要 JDK 21 + Android SDK 34，`gradle :app:assembleDebug`（仓库未带 wrapper，CI 会自动下载 Gradle 8.7）。
 
 包名 `com.miracle.stream`，compileSdk 34，minSdk 26，纯 Java 零第三方依赖。
+
+## 签名说明
+
+debug 包使用仓库内固定签名（`debug.keystore.b64`，CI 构建时解码为 `debug.keystore`），保证每次构建签名一致、可直接覆盖安装。仅 debug 用途，密码为标准 `android`，不得用于正式发布。本地构建前先解码：`base64 -d debug.keystore.b64 > debug.keystore`（macOS 用 `base64 -D -i debug.keystore.b64 -o debug.keystore`）。
