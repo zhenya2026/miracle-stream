@@ -24,6 +24,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.HashSet;
@@ -33,6 +34,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** 傻瓜式界面：打开自动发现 → 点电脑卡片 → 输配对码（首次）→ 启动串流。日志收进高级区。
+ * 双模式：自研主机（奇迹串流主机程序）与星核（Gs* 栈）同时扫描、各自出卡片，
+ * 同一台电脑两张卡都显示；远程/手动 IP 默认自研，高级区另有星核手动连接。
  *
  * 两端自研协议端口（与 Protocol.java 对齐，改端口必须两端同步）：
  *   控制 TCP 47990：配对鉴权/输入/文件/剪贴板/麦克风/关机（与电脑小助手共用）。
@@ -58,7 +61,13 @@ public class MainActivity extends Activity {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Set<String> seenIps = new HashSet<>();
     private Probe probe;
+    private GsProbe gsProbe; // 星核探针，懒创建（首次连星核时）
     private HostScanner scanner;
+    private GsHostScanner gsScanner;
+    private int scanGeneration; // 扫描代次：旧扫描的回调（停扫描触发的 onDone 等）一律忽略
+    private int pendingScans; // 本代还没结束的扫描器数（自研+星核=2）
+    private int scanFoundTotal;
+    private boolean scanCancelledAny;
     private volatile boolean busy;
     private volatile boolean scanning;
     private boolean streamedOnce;
@@ -66,6 +75,8 @@ public class MainActivity extends Activity {
 
     private TextView statusView;
     private ProgressBar spinner;
+    private LinearLayout pinPanel;
+    private TextView pinView;
     private LinearLayout hostList;
     private TextView emptyView;
     private Button rescanButton;
@@ -91,7 +102,7 @@ public class MainActivity extends Activity {
 
         TextView title = text("连接电脑", 30, TEXT, true);
         root.addView(title);
-        TextView sub = text("手机和电脑连同一个 WiFi，电脑上打开奇迹串流主机程序就行", 14, SUB, false);
+        TextView sub = text("手机和电脑连同一个 WiFi，电脑上开奇迹串流主机程序或星核都行", 14, SUB, false);
         sub.setPadding(0, dp(6), 0, dp(22));
         root.addView(sub);
 
@@ -107,11 +118,26 @@ public class MainActivity extends Activity {
         statusCard.addView(statusRow);
         root.addView(statusCard, withBottom(matchWrap(), 16));
 
+        // 星核配对 PIN 面板：未配对连星核时大字显示，电脑端输入后自动继续
+        pinPanel = card();
+        pinPanel.setVisibility(View.GONE);
+        TextView pinTitle = text("在电脑星核里输入这个 PIN", 17, TEXT, true);
+        pinTitle.setGravity(Gravity.CENTER);
+        pinPanel.addView(pinTitle);
+        pinView = text("", 48, ACCENT, true);
+        pinView.setGravity(Gravity.CENTER);
+        pinView.setPadding(0, dp(6), 0, dp(2));
+        pinPanel.addView(pinView);
+        TextView pinHint = text("输完点电脑上的确认，手机这边会自动继续连接", 13, SUB, false);
+        pinHint.setGravity(Gravity.CENTER);
+        pinPanel.addView(pinHint);
+        root.addView(pinPanel, withBottom(matchWrap(), 16));
+
         hostList = new LinearLayout(this);
         hostList.setOrientation(LinearLayout.VERTICAL);
         root.addView(hostList);
 
-        emptyView = text("还没发现电脑，确认主机程序开着、连的是同一个 WiFi", 15, SUB, false);
+        emptyView = text("还没发现电脑，确认奇迹串流主机程序或星核开着、连的是同一个 WiFi", 15, SUB, false);
         emptyView.setGravity(Gravity.CENTER);
         emptyView.setPadding(dp(8), dp(18), dp(8), dp(18));
         emptyView.setVisibility(View.GONE);
@@ -180,7 +206,7 @@ public class MainActivity extends Activity {
         LinearLayout setRow = new LinearLayout(this);
         setRow.setOrientation(LinearLayout.HORIZONTAL);
         Button fpsBtn = bigButton(fpsLabel(), false, v -> {
-            int[] opts = {30, 60, 90, 144};
+            int[] opts = {30, 60, 90, 120, 144};
             int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
             int next = opts[0];
             for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
@@ -230,6 +256,14 @@ public class MainActivity extends Activity {
             }
             connect(ip, ip, false, savedPairCode(ip));
         }), withBottom(matchWrap(), 8));
+        advancedPanel.addView(bigButton("连接星核（手动IP）", false, v -> {
+            String ip = ipInput.getText().toString().trim();
+            if (ip.isEmpty()) {
+                Toast.makeText(this, "先填电脑 IP", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            connectGs(ip, ip);
+        }), withBottom(matchWrap(), 8));
         LinearLayout logRow = new LinearLayout(this);
         logRow.setOrientation(LinearLayout.HORIZONTAL);
         logRow.addView(smallButton("复制日志", v -> {
@@ -265,7 +299,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
-        if (scanner != null && scanner.isRunning()) scanner.stop();
+        scanGeneration++; // 作废本代扫描回调，防停扫描的 onDone 误判没发现/自动切远程
+        scanning = false;
+        stopScanners();
     }
 
     @Override
@@ -282,61 +318,105 @@ public class MainActivity extends Activity {
 
     // ---------- 扫描 ----------
 
+    private void stopScanners() {
+        if (scanner != null && scanner.isRunning()) scanner.stop();
+        if (gsScanner != null && gsScanner.isRunning()) gsScanner.stop();
+    }
+
     private void startScan() {
         if (busy) return;
-        if (scanner != null && scanner.isRunning()) scanner.stop();
+        final int gen = ++scanGeneration; // 先换代，旧扫描停掉触发的回调会被忽略
+        stopScanners();
         seenIps.clear();
         hostList.removeAllViews();
         emptyView.setVisibility(View.GONE);
         scanning = true;
+        pendingScans = 2; // 自研 + 星核，两个都结束才判定没发现/自动切远程
+        scanFoundTotal = 0;
+        scanCancelledAny = false;
         setStatus("正在发现局域网里的电脑…", true);
         scanner = new HostScanner(this, this::appendLog, new HostScanner.Callback() {
             @Override
             public void onFound(String ip, String hostname, String source) {
-                runOnUiThread(() -> addHostCard(ip, hostname));
+                runOnUiThread(() -> {
+                    if (gen == scanGeneration) addHostCard(ip, hostname, false);
+                });
             }
 
             @Override
             public void onDone(int foundCount, boolean cancelled) {
+                onScanDone(gen, foundCount, cancelled);
+            }
+        });
+        gsScanner = new GsHostScanner(this, this::appendLog, new GsHostScanner.Callback() {
+            @Override
+            public void onFound(String ip, String hostname, String source) {
                 runOnUiThread(() -> {
-                    scanning = false;
-                    if (busy) return;
-                    if (foundCount > 0) {
-                        setStatus("发现 " + foundCount + " 台电脑，点卡片连接", false);
-                    } else if (!cancelled) {
-                        // 局域网扫不到：填过远程主机且开了自动切换，就直接切远程连接
-                        String remoteHost = getSharedPreferences("remote", MODE_PRIVATE)
-                                .getString("host", "").trim();
-                        boolean auto = getSharedPreferences("remote", MODE_PRIVATE)
-                                .getBoolean("auto", true);
-                        if (auto && !remoteHost.isEmpty() && !suppressAutoRemoteOnce) {
-                            setStatus("局域网没发现电脑，自动切远程连接…", true);
-                            appendLog("局域网未发现主机，自动切远程 " + remoteHost);
-                            connect(remoteHost, "远程电脑", true,
-                                    getSharedPreferences("helper", MODE_PRIVATE)
-                                            .getString("token", ""));
-                        } else {
-                            emptyView.setVisibility(View.VISIBLE);
-                            setStatus("没发现电脑", false);
-                        }
-                    }
-                    suppressAutoRemoteOnce = false;
+                    if (gen == scanGeneration) addHostCard(ip, hostname, true);
                 });
+            }
+
+            @Override
+            public void onDone(int foundCount, boolean cancelled) {
+                onScanDone(gen, foundCount, cancelled);
             }
         });
         scanner.start();
+        gsScanner.start();
     }
 
-    private void addHostCard(String ip, String hostname) {
-        if (!seenIps.add(ip)) return;
+    /** 两个扫描器 onDone 合并计数：都结束才判定结果（远程只走自研，保持原逻辑）。 */
+    private void onScanDone(int gen, int foundCount, boolean cancelled) {
+        runOnUiThread(() -> {
+            if (gen != scanGeneration) return; // 旧代扫描（已被新扫描/连接/切后台作废）
+            scanFoundTotal += foundCount;
+            if (cancelled) scanCancelledAny = true;
+            if (--pendingScans > 0) {
+                if (scanFoundTotal > 0 && !busy) {
+                    setStatus("发现电脑，点卡片连接", true);
+                }
+                return;
+            }
+            scanning = false;
+            if (busy) return;
+            if (scanFoundTotal > 0) {
+                setStatus("发现 " + scanFoundTotal + " 台电脑，点卡片连接", false);
+            } else if (!scanCancelledAny) {
+                // 局域网扫不到：填过远程主机且开了自动切换，就直接切远程连接（自研）
+                String remoteHost = getSharedPreferences("remote", MODE_PRIVATE)
+                        .getString("host", "").trim();
+                boolean auto = getSharedPreferences("remote", MODE_PRIVATE)
+                        .getBoolean("auto", true);
+                if (auto && !remoteHost.isEmpty() && !suppressAutoRemoteOnce) {
+                    setStatus("局域网没发现电脑，自动切远程连接…", true);
+                    appendLog("局域网未发现主机，自动切远程 " + remoteHost);
+                    connect(remoteHost, "远程电脑", true,
+                            getSharedPreferences("helper", MODE_PRIVATE)
+                                    .getString("token", ""));
+                } else {
+                    emptyView.setVisibility(View.VISIBLE);
+                    setStatus("没发现电脑", false);
+                }
+            }
+            suppressAutoRemoteOnce = false;
+        });
+    }
+
+    private void addHostCard(String ip, String hostname, boolean gs) {
+        // 去重键 = ip+类型：同一台电脑自研/星核两张卡都显示
+        if (!seenIps.add(ip + "|" + (gs ? "gs" : "miracle"))) return;
         String name = hostname == null || hostname.trim().isEmpty() ? "电脑" : hostname.trim();
         LinearLayout card = card();
         card.setClickable(true);
-        card.setOnClickListener(v -> connect(ip, name, false, savedPairCode(ip)));
-        card.setOnLongClickListener(v -> {
-            showPairCodeDialog(ip, name, false);
-            return true;
-        });
+        if (gs) {
+            card.setOnClickListener(v -> connectGs(ip, name));
+        } else {
+            card.setOnClickListener(v -> connect(ip, name, false, savedPairCode(ip)));
+            card.setOnLongClickListener(v -> {
+                showPairCodeDialog(ip, name, false);
+                return true;
+            });
+        }
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -347,7 +427,8 @@ public class MainActivity extends Activity {
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setPadding(dp(14), 0, dp(10), 0);
         texts.addView(text(name, 19, TEXT, true));
-        texts.addView(text(ip + " · 在线（长按改配对码）", 14, ACCENT, false));
+        texts.addView(text(ip + " · " + (gs ? "星核" : "自研主机") + " · 在线"
+                + (gs ? "" : "（长按改配对码）"), 14, ACCENT, false));
         row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView go = text("连接 ›", 17, ACCENT, true);
         row.addView(go);
@@ -435,7 +516,9 @@ public class MainActivity extends Activity {
             showPairCodeDialog(ip, name, remote);
             return;
         }
-        if (scanner != null && scanner.isRunning()) scanner.stop();
+        scanGeneration++; // 作废扫描回调，防停扫描的 onDone 干扰连接状态
+        scanning = false;
+        stopScanners();
         getSharedPreferences("probe", MODE_PRIVATE).edit().putString("ip", ip).apply();
         busy = true;
         setStatus("正在连接 " + name + (remote ? "（远程）" : "") + "…", true);
@@ -514,6 +597,7 @@ public class MainActivity extends Activity {
                     intent.putExtra(StreamActivity.EXTRA_FPS, chosenFps());
                     intent.putExtra(StreamActivity.EXTRA_BITRATE, chosenBitrateKbps());
                     intent.putExtra(StreamActivity.EXTRA_REMOTE, remote);
+                    intent.putExtra(StreamActivity.EXTRA_MODE, "miracle");
                     startActivity(intent);
                 });
             } catch (Exception e) {
@@ -524,6 +608,100 @@ public class MainActivity extends Activity {
                     cause = cause.getCause();
                 }
                 setStatus("连接失败：检查配对码/主机程序/端口，展开「高级」复制日志", false);
+            } finally {
+                busy = false;
+            }
+        });
+    }
+
+    // ---------- 星核一键连接：查主机 →（未配对时）PIN 配对 → 启动会话 ----------
+
+    private void showPin(String pin) {
+        runOnUiThread(() -> {
+            pinView.setText(pin);
+            pinPanel.setVisibility(View.VISIBLE);
+        });
+    }
+
+    private void hidePin() {
+        runOnUiThread(() -> pinPanel.setVisibility(View.GONE));
+    }
+
+    private void connectGs(String ip, String name) {
+        if (busy) {
+            Toast.makeText(this, "正在连接，稍等", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        scanGeneration++; // 作废扫描回调，防停扫描的 onDone 干扰连接状态
+        scanning = false;
+        stopScanners();
+        getSharedPreferences("probe", MODE_PRIVATE).edit().putString("ip", ip).apply();
+        busy = true;
+        setStatus("正在连接星核 " + name + "…", true);
+        executor.execute(() -> {
+            try {
+                if (gsProbe == null) gsProbe = new GsProbe(getFilesDir(), this::appendLog);
+                gsProbe.host = ip;
+                appendLog("=== 星核一键连接 " + name + " @ " + ip + " ===");
+                gsProbe.serverInfo();
+
+                if (gsProbe.hasStoredServerCert()) {
+                    // 已配对过：拉列表失败是网络/主机忙问题，绝不误判未配对重走 PIN。
+                    setStatus("已配对星核，正在准备画面…", true);
+                    try {
+                        gsProbe.appList();
+                    } catch (Exception e) {
+                        throw new IllegalStateException("已配对星核，但主机没响应（多半主机忙或网络问题，稍后重试，不要重新配对）: "
+                                + e.getMessage(), e);
+                    }
+                    appendLog("已配对星核（本地有证书），跳过 PIN");
+                } else {
+                    String pin = String.format(Locale.US, "%04d",
+                            new SecureRandom().nextInt(10000));
+                    appendLog("星核未配对，生成 PIN 等待电脑端输入");
+                    showPin(pin);
+                    setStatus("在电脑星核里输入 PIN…", true);
+                    gsProbe.pair(pin);
+                    hidePin();
+                    setStatus("星核配对成功", true);
+                    gsProbe.appList();
+                }
+
+                if (gsProbe.apps.isEmpty()) throw new IllegalStateException("星核没有可启动的画面");
+                GsProbe.App target = gsProbe.apps.get(0);
+                for (GsProbe.App app : gsProbe.apps) {
+                    if (app.title != null && app.title.toLowerCase(Locale.US).contains("desktop")) {
+                        target = app;
+                        break;
+                    }
+                }
+                setStatus("正在启动「" + target.title + "」…", true);
+                GsProbe.SessionParams params = gsProbe.launch(target.id, chosenFps());
+                appendLog("=== 星核会话已启动，打开串流页 ===");
+                setStatus("会话已启动，正在打开画面…", true);
+                streamedOnce = true;
+                final String appTitle = target.title;
+                runOnUiThread(() -> {
+                    Intent intent = new Intent(this, StreamActivity.class);
+                    intent.putExtra(StreamActivity.EXTRA_HOST, params.host);
+                    intent.putExtra(StreamActivity.EXTRA_SESSION_URL, params.sessionUrl);
+                    intent.putExtra(StreamActivity.EXTRA_RIKEY_HEX, GsProbe.hex(params.riKey));
+                    intent.putExtra(StreamActivity.EXTRA_APP_TITLE, appTitle);
+                    intent.putExtra(StreamActivity.EXTRA_FPS, chosenFps());
+                    intent.putExtra(StreamActivity.EXTRA_BITRATE, chosenBitrateKbps());
+                    intent.putExtra(StreamActivity.EXTRA_REMOTE, false);
+                    intent.putExtra(StreamActivity.EXTRA_MODE, "gs");
+                    startActivity(intent);
+                });
+            } catch (Exception e) {
+                hidePin();
+                appendLog("!!! 星核连接失败: " + e.getMessage());
+                Throwable cause = e.getCause();
+                while (cause != null) {
+                    appendLog("    原因: " + cause);
+                    cause = cause.getCause();
+                }
+                setStatus("星核连接失败：检查星核是否开着、PIN 是否输对，展开「高级」复制日志", false);
             } finally {
                 busy = false;
             }

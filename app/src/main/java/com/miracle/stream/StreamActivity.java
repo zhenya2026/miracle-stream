@@ -59,7 +59,10 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * 串流页（阶段1）：全屏横屏 SurfaceView + MediaCodec H.264 硬解低延迟。
+ * 串流页：全屏横屏 SurfaceView + MediaCodec H.264 硬解低延迟。双模式共用本页：
+ * 自研（StreamSession）与星核（GsStreamSession）都走 {@link StreamControl} 接口，
+ * EXTRA_MODE="gs" 为星核。星核模式下手柄/编辑键位、麦克风、文件互传、剪贴板、
+ * 配对口令、远程关机/重启、声音不可用（菜单按钮带 ✕，点了弹说明不执行假动作）。
  * 2340x1080 等比铺满不变形；顶部状态提示（协商中/等待第一帧/已出画面+帧率包数），
  * 退出按钮/返回键干净退出，切后台（onPause）立即断开防发热。
  */
@@ -72,6 +75,7 @@ public class StreamActivity extends Activity {
     static final String EXTRA_FPS = "fps";
     static final String EXTRA_BITRATE = "bitrateKbps";
     static final String EXTRA_REMOTE = "remote"; // true=5G/外网直连，false=局域网
+    static final String EXTRA_MODE = "mode"; // "gs"=星核，"miracle"/缺省=自研主机
 
     // 输入模式：菜单三选一。手柄模式锁定——覆盖层吞全部触摸，点按键外绝不切键鼠。
     static final int MODE_MOUSE = 0;
@@ -85,7 +89,8 @@ public class StreamActivity extends Activity {
     private static final int WIDTH = 2340;
     private static final int HEIGHT = 1080;
 
-    private StreamSession session;
+    private StreamControl session;
+    private boolean gsMode; // true=星核模式
     private String appTitle = "";
     private volatile boolean sessionStarted;
     private volatile boolean finishingSession;
@@ -181,10 +186,9 @@ public class StreamActivity extends Activity {
         host = getIntent().getStringExtra(EXTRA_HOST);
         if (host == null) host = "";
         remote = getIntent().getBooleanExtra(EXTRA_REMOTE, false);
-        String sessionUrl = getIntent().getStringExtra(EXTRA_PAIRING_CODE);
-        if (sessionUrl == null || sessionUrl.isEmpty()) {
-            sessionUrl = getIntent().getStringExtra(EXTRA_SESSION_URL);
-        }
+        gsMode = "gs".equals(getIntent().getStringExtra(EXTRA_MODE));
+        String sessionUrl = getIntent().getStringExtra(EXTRA_SESSION_URL);
+        String pairingCode = getIntent().getStringExtra(EXTRA_PAIRING_CODE);
         String riKeyHex = getIntent().getStringExtra(EXTRA_RIKEY_HEX);
         appTitle = getIntent().getStringExtra(EXTRA_APP_TITLE);
         if (appTitle == null) appTitle = "";
@@ -195,6 +199,8 @@ public class StreamActivity extends Activity {
         if (mouseSpeedIdx < 0 || mouseSpeedIdx > 2) mouseSpeedIdx = 1;
         inputMode = prefs.getInt("inputMode", MODE_MOUSE);
         if (inputMode < MODE_MOUSE || inputMode > MODE_GAMEPAD) inputMode = MODE_MOUSE;
+        // 星核不支持虚拟手柄：存的是手柄模式也强制切回鼠标（不覆盖存档，回自研仍是手柄）
+        if (gsMode && inputMode == MODE_GAMEPAD) inputMode = MODE_MOUSE;
         muted = prefs.getBoolean("muted", false);
         clipboardAuto = getSharedPreferences("helper", MODE_PRIVATE)
                 .getBoolean("clipboardAuto", false);
@@ -299,11 +305,15 @@ public class StreamActivity extends Activity {
         LinearLayout row1 = menuRow();
         modeButtons[MODE_MOUSE] = overlayButton("鼠标", v -> { setInputMode(MODE_MOUSE); pokeMenu(); });
         modeButtons[MODE_TOUCH] = overlayButton("触控", v -> { setInputMode(MODE_TOUCH); pokeMenu(); });
-        modeButtons[MODE_GAMEPAD] = overlayButton("手柄", v -> { setInputMode(MODE_GAMEPAD); pokeMenu(); });
+        modeButtons[MODE_GAMEPAD] = overlayButton(gsMode ? "手柄✕" : "手柄", v -> {
+            if (gsUnsupported("手柄")) return;
+            setInputMode(MODE_GAMEPAD); pokeMenu();
+        });
         row1.addView(modeButtons[MODE_MOUSE]);
         row1.addView(modeButtons[MODE_TOUCH]);
         row1.addView(modeButtons[MODE_GAMEPAD]);
-        row1.addView(overlayButton("编辑键位", v -> {
+        row1.addView(overlayButton(gsMode ? "编辑键位✕" : "编辑键位", v -> {
+            if (gsUnsupported("编辑键位")) return;
             setInputMode(MODE_GAMEPAD);
             gamepadOverlay.setEditMode(true);
             setMenuVisible(false);
@@ -329,9 +339,15 @@ public class StreamActivity extends Activity {
             pokeMenu();
         });
         row2.addView(displayButton);
-        soundButton = overlayButton("", v -> { toggleMuted(); pokeMenu(); });
+        soundButton = overlayButton("", v -> {
+            if (gsUnsupported("声音")) return;
+            toggleMuted(); pokeMenu();
+        });
         row2.addView(soundButton);
-        micButton = overlayButton("", v -> { toggleMic(); pokeMenu(); });
+        micButton = overlayButton("", v -> {
+            if (gsUnsupported("麦克风")) return;
+            toggleMic(); pokeMenu();
+        });
         row2.addView(micButton);
         mouseSpeedButton = overlayButton("鼠标速度:" + MOUSE_SPEED_LABELS[mouseSpeedIdx], v -> {
             mouseSpeedIdx = (mouseSpeedIdx + 1) % 3;
@@ -347,7 +363,7 @@ public class StreamActivity extends Activity {
 
         LinearLayout row3 = menuRow();
         fpsButton = overlayButton(fpsLabel(), v -> {
-            int[] opts = {30, 60, 90, 144};
+            int[] opts = {30, 60, 90, 120, 144};
             int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
             int next = opts[0];
             for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
@@ -370,16 +386,31 @@ public class StreamActivity extends Activity {
             pokeMenu();
         });
         row3.addView(bitrateButton);
-        row3.addView(overlayButton("文件互传", v -> { setMenuVisible(false); showFileDialog(); }));
-        clipboardButton = overlayButton("", v -> { setMenuVisible(false); showClipboardDialog(); });
+        row3.addView(overlayButton(gsMode ? "文件互传✕" : "文件互传", v -> {
+            if (gsUnsupported("文件互传")) return;
+            setMenuVisible(false); showFileDialog();
+        }));
+        clipboardButton = overlayButton("", v -> {
+            if (gsUnsupported("剪贴板")) return;
+            setMenuVisible(false); showClipboardDialog();
+        });
         row3.addView(clipboardButton);
         equalizeRow(row3);
         menuPanel.addView(row3);
 
         LinearLayout row4 = menuRow();
-        row4.addView(overlayButton("配对口令", v -> { setMenuVisible(false); showTokenDialog(); }));
-        row4.addView(overlayButton("远程关机", v -> { setMenuVisible(false); confirmPower("shutdown", "关机"); }));
-        row4.addView(overlayButton("远程重启", v -> { setMenuVisible(false); confirmPower("restart", "重启"); }));
+        row4.addView(overlayButton(gsMode ? "配对口令✕" : "配对口令", v -> {
+            if (gsUnsupported("配对口令")) return;
+            setMenuVisible(false); showTokenDialog();
+        }));
+        row4.addView(overlayButton(gsMode ? "远程关机✕" : "远程关机", v -> {
+            if (gsUnsupported("远程关机")) return;
+            setMenuVisible(false); confirmPower("shutdown", "关机");
+        }));
+        row4.addView(overlayButton(gsMode ? "远程重启✕" : "远程重启", v -> {
+            if (gsUnsupported("远程重启")) return;
+            setMenuVisible(false); confirmPower("restart", "重启");
+        }));
         row4.addView(overlayButton("日志", v -> {
             boolean show = logPanel.getVisibility() != View.VISIBLE;
             logPanel.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -482,56 +513,67 @@ public class StreamActivity extends Activity {
         setInputMode(inputMode);
         refreshMenuLabels();
         if (remote) appendLog("远程直连主机 " + host + "（5G/外网）");
-        if (clipboardAuto) startClipboardPoll();
+        if (clipboardAuto && !gsMode) startClipboardPoll(); // 星核无剪贴板通道，不轮询
         pokeMenu(); // 菜单先显示，4 秒无操作自动隐藏
         surfaceView.setOnTouchListener(this::onStreamTouch);
 
-        // 配对口令：EXTRA_PAIRING_CODE 优先，旧 sessionUrl/已存口令兜底；没有口令鉴权必被拒
-        String effectiveSessionUrl = sessionUrl;
-        if (effectiveSessionUrl == null || effectiveSessionUrl.isEmpty()) {
+        // 自研：配对口令 EXTRA_PAIRING_CODE 优先，旧 sessionUrl/已存口令兜底，没有口令鉴权必被拒。
+        // 星核：不要求配对口令，sessionUrl 是 launch 下发的 rtspenc 地址，riKeyHex 解 hex 传入。
+        String effectiveSessionUrl;
+        if (gsMode) {
+            effectiveSessionUrl = sessionUrl;
+        } else if (pairingCode != null && !pairingCode.isEmpty()) {
+            effectiveSessionUrl = pairingCode;
+        } else if (sessionUrl != null && !sessionUrl.isEmpty()) {
+            effectiveSessionUrl = sessionUrl;
+        } else {
             effectiveSessionUrl = getSharedPreferences("helper", MODE_PRIVATE)
                     .getString("token", "");
         }
-        if (host.isEmpty() || effectiveSessionUrl.isEmpty()) {
+        if (host.isEmpty() || effectiveSessionUrl == null || effectiveSessionUrl.isEmpty()) {
             sessionStatus = "参数缺失，无法串流";
-            appendLog("启动参数缺失 host=" + host + " 配对口令为空");
+            appendLog("启动参数缺失 host=" + host + (gsMode
+                    ? " 星核 sessionUrl 为空" : " 配对口令为空"));
             return;
         }
 
-        // riKeyHex 旧参数已不用（自研协议无 riKey），保留读取免旧调用方崩
         int fps = getIntent().getIntExtra(EXTRA_FPS, 60);
         int bitrate = getIntent().getIntExtra(EXTRA_BITRATE, 14000);
-        appendLog("串流设置 请求画面=" + WIDTH + "x" + HEIGHT + "x" + fps + " 码率=" + bitrate + "Kbps");
-        // A路定版新构造：host / pairingCode / width / height（2340x1080 铺满不变形）
-        session = new StreamSession(host, effectiveSessionUrl, WIDTH, HEIGHT, this::appendLog,
-                new StreamSession.Callback() {
-                    @Override
-                    public void onStatus(String status) {
-                        sessionStatus = status;
-                    }
+        appendLog((gsMode ? "星核模式" : "自研模式") + "串流 请求画面=" + WIDTH + "x" + HEIGHT
+                + "x" + fps + " 码率=" + bitrate + "Kbps");
+        StreamControl.Callback callback = new StreamControl.Callback() {
+            @Override
+            public void onStatus(String status) {
+                sessionStatus = status;
+            }
 
-                    @Override
-                    public void onFrame(byte[] annexB, long frameIndex, boolean containsIdr) {
-                        feedFrame(annexB, containsIdr);
-                    }
+            @Override
+            public void onFrame(byte[] annexB, long frameIndex, boolean containsIdr) {
+                feedFrame(annexB, containsIdr);
+            }
 
-                    @Override
-                    public void onError(String message) {
-                        errorStatus = message;
-                        appendLog("会话错误: " + message);
-                    }
+            @Override
+            public void onError(String message) {
+                errorStatus = message;
+                appendLog("会话错误: " + message);
+            }
 
-                    @Override
-                    public void onTerminated(String message) {
-                        appendLog(message);
-                        runOnUiThread(() -> {
-                            Toast.makeText(StreamActivity.this, message, Toast.LENGTH_LONG).show();
-                            handler.postDelayed(() -> stopAndFinish(false), 1200);
-                        });
-                    }
-                }, fps, bitrate);
+            @Override
+            public void onTerminated(String message) {
+                appendLog(message);
+                runOnUiThread(() -> {
+                    Toast.makeText(StreamActivity.this, message, Toast.LENGTH_LONG).show();
+                    handler.postDelayed(() -> stopAndFinish(false), 1200);
+                });
+            }
+        };
+        session = gsMode
+                ? new GsStreamSession(getFilesDir(), host, effectiveSessionUrl,
+                        Probe.unhex(riKeyHex), this::appendLog, callback, fps, bitrate)
+                : new StreamSession(host, effectiveSessionUrl, WIDTH, HEIGHT,
+                        this::appendLog, callback, fps, bitrate);
 
-        session.setMuted(muted);
+        session.setMuted(!gsMode && muted); // 星核声音开关不可用，别让存档静音把声音关死
         sessionStarted = true;
         lastStatsMs = System.currentTimeMillis();
         handler.postDelayed(statsRunnable, 500);
@@ -921,11 +963,10 @@ public class StreamActivity extends Activity {
         } else {
             sb.append(sessionStatus);
         }
-        if (session != null && session.video() != null) {
-            VideoReceiver v = session.video();
-            sb.append(" · 包").append(v.packets)
-                    .append(" 帧").append(v.framesComplete)
-                    .append(" 丢").append(v.framesDropped)
+        if (session != null) {
+            sb.append(" · 包").append(session.videoPackets())
+                    .append(" 帧").append(session.videoFrames())
+                    .append(" 丢").append(session.videoDropped())
                     .append(" 音频包").append(session.audioPackets());
         }
         statusView.setText(sb.toString());
@@ -949,13 +990,27 @@ public class StreamActivity extends Activity {
 
     // ---------- 输入模式 / 声音 ----------
 
+    /** 星核模式不支持的功能：弹说明、不执行假动作。返回 true 表示已拦截。 */
+    private boolean gsUnsupported(String feature) {
+        if (!gsMode) return false;
+        Toast.makeText(this, "星核模式不支持" + feature + "，连自研主机才有",
+                Toast.LENGTH_LONG).show();
+        appendLog("星核模式不支持" + feature + "（连自研主机才有）");
+        pokeMenu();
+        return true;
+    }
+
     private void setInputMode(int mode) {
+        if (gsMode && mode == MODE_GAMEPAD) mode = MODE_MOUSE; // 星核无虚拟手柄，兜底
         if (gamepadOverlay != null && inputMode == MODE_GAMEPAD && mode != MODE_GAMEPAD) {
             gamepadOverlay.setEditMode(false);
             gamepadOverlay.resetState(); // 先发中立帧再切走，防主机端粘键
         }
         inputMode = mode;
-        getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("inputMode", mode).apply();
+        // 星核模式不写存档：强制鼠标/临时切换不覆盖自研模式的手柄偏好
+        if (!gsMode) {
+            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("inputMode", mode).apply();
+        }
         if (gamepadOverlay != null) {
             gamepadOverlay.setVisibility(mode == MODE_GAMEPAD ? View.VISIBLE : View.GONE);
         }
@@ -980,10 +1035,11 @@ public class StreamActivity extends Activity {
     }
 
     private void refreshMenuLabels() {
-        if (soundButton != null) soundButton.setText(muted ? "声音:关" : "声音:开");
-        if (micButton != null) micButton.setText(micOn ? "麦克风:开" : "麦克风:关");
+        String mark = gsMode ? "✕" : ""; // 星核不支持项带 ✕，点了弹说明
+        if (soundButton != null) soundButton.setText((muted ? "声音:关" : "声音:开") + mark);
+        if (micButton != null) micButton.setText((micOn ? "麦克风:开" : "麦克风:关") + mark);
         if (clipboardButton != null) {
-            clipboardButton.setText(clipboardAuto ? "剪贴板:自动" : "剪贴板");
+            clipboardButton.setText((clipboardAuto ? "剪贴板:自动" : "剪贴板") + mark);
         }
     }
 
@@ -1181,7 +1237,7 @@ public class StreamActivity extends Activity {
     private final Runnable clipboardPollRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!clipboardAuto || finishingSession) return;
+            if (!clipboardAuto || finishingSession || gsMode) return;
             if (ensureHelperQuiet()) {
                 String local = readLocalClipboard();
                 if (local != null && !local.equals(lastSyncedClipboard)) {

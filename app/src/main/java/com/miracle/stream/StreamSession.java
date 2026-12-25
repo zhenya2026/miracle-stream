@@ -24,15 +24,9 @@ import java.util.concurrent.LinkedBlockingQueue;
  * 或 miracle://host:port?code=口令；riKey 已不用（保留参数免改调用方）。
  * 新代码建议用带 pairingCode/width/height 的构造。
  */
-final class StreamSession {
-    interface Callback {
-        void onStatus(String status);
-
-        void onFrame(byte[] annexB, long frameIndex, boolean containsIdr);
-
-        void onError(String message);
-
-        void onTerminated(String message);
+final class StreamSession implements StreamControl {
+    /** 兼容旧引用；新代码用 {@link StreamControl.Callback}。 */
+    interface Callback extends StreamControl.Callback {
     }
 
     /** 电脑经控制连接发来的、非串流核心消息（剪贴板/ok/error 等）转交处。 */
@@ -49,7 +43,7 @@ final class StreamSession {
     private final int controlPort;
     private final String pairingCode;
     private final Probe.Logger logger;
-    private final Callback callback;
+    private final StreamControl.Callback callback;
     private final int width;
     private final int height;
     private final int fps;
@@ -94,13 +88,13 @@ final class StreamSession {
 
     /** 兼容旧调用方的构造：sessionUrl 传口令或 miracle://…?code=口令。 */
     StreamSession(File filesDir, String host, String sessionUrl, byte[] riKey,
-                  Probe.Logger logger, Callback callback, int fps, int bitrateKbps) {
+                  Probe.Logger logger, StreamControl.Callback callback, int fps, int bitrateKbps) {
         this(host, parseCode(sessionUrl), Protocol.DEFAULT_WIDTH,
                 Protocol.DEFAULT_HEIGHT, logger, callback, fps, bitrateKbps);
     }
 
     StreamSession(String host, String pairingCode, int width, int height,
-                  Probe.Logger logger, Callback callback, int fps, int bitrateKbps) {
+                  Probe.Logger logger, StreamControl.Callback callback, int fps, int bitrateKbps) {
         // host 可带端口 host:port（公网直连改端口时用），默认协议端口
         String h = host == null ? "" : host.trim();
         int port = Protocol.TCP_CONTROL_PORT;
@@ -145,7 +139,8 @@ final class StreamSession {
      * 在后台线程调用：绑 UDP 收包 → TCP 连接鉴权 → start_stream 协商 →
      * 开 ping 收媒体 → 起读写/节拍线程。失败抛异常，调用方负责 stop 清理。
      */
-    void start() throws Exception {
+    @Override
+    public void start() throws Exception {
         running = true;
         callback.onStatus("正在连接电脑…");
 
@@ -362,7 +357,8 @@ final class StreamSession {
         }
     }
 
-    void requestIdrThrottled() {
+    @Override
+    public void requestIdrThrottled() {
         long now = System.currentTimeMillis();
         if (now - lastIdrRequestMs < 1000) return;
         lastIdrRequestMs = now;
@@ -374,7 +370,8 @@ final class StreamSession {
 
     // ---------- 输入（JSON，字段约定见 Protocol） ----------
 
-    void mouseMoveRel(int dx, int dy) {
+    @Override
+    public void mouseMoveRel(int dx, int dy) {
         if (dx == 0 && dy == 0) return;
         synchronized (this) {
             pendingDx += dx;
@@ -405,7 +402,8 @@ final class StreamSession {
         }
     }
 
-    void mouseMoveAbs(int x, int y, int width, int height) {
+    @Override
+    public void mouseMoveAbs(int x, int y, int width, int height) {
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", Protocol.MSG_MOUSE_MOVE_ABS);
@@ -418,7 +416,8 @@ final class StreamSession {
         }
     }
 
-    void mouseButton(boolean down, int button) { // 1左 2中 3右 4/5侧键
+    @Override
+    public void mouseButton(boolean down, int button) { // 1左 2中 3右 4/5侧键
         flushMouseNow();
         try {
             JSONObject msg = new JSONObject();
@@ -437,7 +436,8 @@ final class StreamSession {
         flushMouseIfDue(System.currentTimeMillis());
     }
 
-    void mouseScroll(int amount) { // 120=一格，正=上滚
+    @Override
+    public void mouseScroll(int amount) { // 120=一格，正=上滚
         if (amount == 0) return;
         try {
             JSONObject msg = new JSONObject();
@@ -449,7 +449,8 @@ final class StreamSession {
     }
 
     // 键盘：vk=Windows 虚拟键码，modifiers Shift=1 Ctrl=2 Alt=4 Meta=8
-    void keyEvent(int vkCode, boolean down, int modifiers) {
+    @Override
+    public void keyEvent(int vkCode, boolean down, int modifiers) {
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", Protocol.MSG_KEY);
@@ -461,13 +462,15 @@ final class StreamSession {
         }
     }
 
-    void keyTap(int vkCode, int modifiers) {
+    @Override
+    public void keyTap(int vkCode, int modifiers) {
         keyEvent(vkCode, true, modifiers);
         keyEvent(vkCode, false, modifiers);
     }
 
     /** 文字整段发送（含中文 IME 上屏），电脑端用 Unicode 注入。 */
-    void sendUtf8Text(String text) {
+    @Override
+    public void sendUtf8Text(String text) {
         if (text == null || text.isEmpty()) return;
         try {
             JSONObject msg = new JSONObject();
@@ -485,7 +488,8 @@ final class StreamSession {
      * 屏幕坐标需自行取反 ly），扳机 0..1。50Hz 限频合并，量化后状态不变不发，
      * 1 秒保活重发一次防电脑端误判掉线/按键卡住。
      */
-    void gamepadState(int buttons, float lx, float ly, float rx, float ry,
+    @Override
+    public void gamepadState(int buttons, float lx, float ly, float rx, float ry,
                       float lt, float rt) {
         int qLx = quantizeStick(lx);
         int qLy = quantizeStick(ly);
@@ -562,7 +566,8 @@ final class StreamSession {
 
     // ---------- 状态/音频 ----------
 
-    boolean isControlConnected() {
+    @Override
+    public boolean isControlConnected() {
         return controlConnected;
     }
 
@@ -578,12 +583,32 @@ final class StreamSession {
         return sessionId;
     }
 
-    void setMuted(boolean muted) {
+    @Override
+    public void setMuted(boolean muted) {
         if (audio != null) audio.setMuted(muted);
     }
 
-    long audioPackets() {
+    @Override
+    public long audioPackets() {
         return audio != null ? audio.packets() : 0;
+    }
+
+    @Override
+    public long videoPackets() {
+        VideoReceiver v = video;
+        return v != null ? v.packets : 0;
+    }
+
+    @Override
+    public long videoFrames() {
+        VideoReceiver v = video;
+        return v != null ? v.framesComplete : 0;
+    }
+
+    @Override
+    public long videoDropped() {
+        VideoReceiver v = video;
+        return v != null ? v.framesDropped : 0;
     }
 
     /**
@@ -591,7 +616,8 @@ final class StreamSession {
      * 可从 UI 线程调（关 socket 放后台线程，不阻塞 UI）。
      * cancelSession 旧参数保留兼容：true 时发 stop_stream 结束电脑端会话。
      */
-    void stop(boolean cancelSession) {
+    @Override
+    public void stop(boolean cancelSession) {
         synchronized (this) {
             if (stopped) return;
             stopped = true;

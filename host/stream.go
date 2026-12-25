@@ -53,7 +53,7 @@ func (p *StreamParams) normalize() {
 	}
 	p.Width &^= 1
 	p.Height &^= 1
-	if p.FPS <= 0 || p.FPS > 120 {
+	if p.FPS <= 0 || p.FPS > 144 {
 		p.FPS = 60
 	}
 	if p.BitrateKbps <= 0 || p.BitrateKbps > 100000 {
