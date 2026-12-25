@@ -65,6 +65,8 @@ final class VideoReceiver {
         final long frameId;
         final long firstSeenMs = System.currentTimeMillis();
         final byte[][] frags;
+        final java.util.Map<Integer, byte[]> parity = new HashMap<>();
+        final java.util.Map<Integer, Integer> parityLastLen = new HashMap<>();
         int received;
         boolean keyframe;
 
@@ -87,7 +89,7 @@ final class VideoReceiver {
     void start() throws Exception {
         socket = bindClientSocket(Protocol.CLIENT_UDP_VIDEO_PORT, logger, "video", host);
         try {
-            socket.setReceiveBufferSize(1 << 20);
+            socket.setReceiveBufferSize(4 << 20);
         } catch (Exception ignored) {
             // 个别机型不让调大，忽略
         }
@@ -95,8 +97,9 @@ final class VideoReceiver {
         running = true;
         recvThread = new Thread(this::recvLoop, "video-recv");
         recvThread.setDaemon(true);
+        recvThread.setPriority(Thread.MAX_PRIORITY); // 收包线程最高优先级，防调度延迟溢出缓冲
         recvThread.start();
-        logger.log("视频接收就绪 本地端口=" + socket.getLocalPort()
+        logger.log("视频接收就绪 本地端口=" + socket.getLocalPort() + " 接收缓冲=" + socket.getReceiveBufferSize()
                 + " 电脑=" + host + ":" + serverPort);
     }
 
@@ -228,7 +231,10 @@ final class VideoReceiver {
         int fragIndex = Protocol.le16(data, off + 12);
         int fragCount = Protocol.le16(data, off + 14);
         int payloadLen = Protocol.le16(data, off + 20);
-        if (fragCount < 1 || fragCount > MAX_FRAGS || fragIndex >= fragCount
+        boolean isParity = (flags & Protocol.FLAG_PARITY) != 0;
+        if (fragCount < 1 || fragCount > MAX_FRAGS
+                || (!isParity && fragIndex >= fragCount)
+                || (isParity && fragIndex * 8 >= fragCount)
                 || payloadLen < 0 || Protocol.VIDEO_HEADER_LEN + payloadLen > len) {
             logBadPacket("分片头异常 frame=" + frameId + " frag=" + fragIndex
                     + "/" + fragCount + " payload=" + payloadLen + " len=" + len);
@@ -257,12 +263,21 @@ final class VideoReceiver {
             return;
         }
         if ((flags & Protocol.FLAG_KEYFRAME) != 0) frame.keyframe = true;
-        if (frame.frags[fragIndex] != null) return; // 重复分片
-        byte[] frag = new byte[payloadLen];
-        System.arraycopy(data, off + Protocol.VIDEO_HEADER_LEN, frag, 0, payloadLen);
-        frame.frags[fragIndex] = frag;
-        frame.received++;
-
+        if (isParity) {
+            if (!frame.parity.containsKey(fragIndex)) {
+                byte[] par = new byte[payloadLen];
+                System.arraycopy(data, off + Protocol.VIDEO_HEADER_LEN, par, 0, payloadLen);
+                frame.parity.put(fragIndex, par);
+                frame.parityLastLen.put(fragIndex, Protocol.le16(data, off + 22));
+            }
+        } else {
+            if (frame.frags[fragIndex] != null) return; // 重复分片
+            byte[] frag = new byte[payloadLen];
+            System.arraycopy(data, off + Protocol.VIDEO_HEADER_LEN, frag, 0, payloadLen);
+            frame.frags[fragIndex] = frag;
+            frame.received++;
+        }
+        tryRecover(frame);
         if (frame.received == frame.frags.length) {
             pending.remove(frameId);
             deliver(frame);
@@ -273,6 +288,38 @@ final class VideoReceiver {
     private static long frameDiff(long a, long b) {
         long d = (a - b) & 0xFFFFFFFFL;
         return d >= 0x80000000L ? d - 0x100000000L : d;
+    }
+
+    /** FEC 恢复：每组 8 片恰好缺 1 片且校验包已到时 XOR 还原。 */
+    private void tryRecover(FrameAsm frame) {
+        for (Map.Entry<Integer, byte[]> e : frame.parity.entrySet()) {
+            int start = e.getKey() * 8;
+            int end = Math.min(start + 8, frame.frags.length);
+            int missing = -1;
+            for (int i = start; i < end; i++) {
+                if (frame.frags[i] == null) {
+                    if (missing >= 0) { missing = -2; break; }
+                    missing = i;
+                }
+            }
+            if (missing < 0) continue;
+            byte[] rec = e.getValue().clone();
+            for (int i = start; i < end; i++) {
+                if (i == missing) continue;
+                byte[] f = frame.frags[i];
+                for (int j = 0; j < f.length && j < rec.length; j++) rec[j] ^= f[j];
+            }
+            int len = rec.length;
+            if (missing == end - 1) {
+                int lastLen = frame.parityLastLen.getOrDefault(e.getKey(), len);
+                if (lastLen > 0 && lastLen < len) len = lastLen;
+            }
+            byte[] frag = new byte[len];
+            System.arraycopy(rec, 0, frag, 0, len);
+            frame.frags[missing] = frag;
+            frame.received++;
+            logDrop("FEC 恢复分片 frame=" + frame.frameId + " frag=" + missing);
+        }
     }
 
     private void deliver(FrameAsm frame) {

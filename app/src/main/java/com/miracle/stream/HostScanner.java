@@ -32,11 +32,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 局域网发现（自研协议，与 host/discovery.go 对齐）：
- * UDP 47995 广播发 "MIRACLE_DISCOVER"，主机单播回 JSON
+ * UDP 48995 广播发 "MIRACLE_DISCOVER"，主机单播回 JSON
  * {"magic":"MIRACLE_STREAM","version":1,"name":主机名,"ips":[...],
- *  "control_port":47990,"video_port":47991,"audio_port":47992}；
- * 主机每 3 秒也向 47995 广播同一 JSON，本类绑 47995 被动收得到。
- * UDP 没发现时兜底：/24 子网扫 TCP 47990，连上读 hello 确认是奇迹串流主机
+ *  "control_port":48990,"video_port":48991,"audio_port":48992}；
+ * 主机每 3 秒也向 48995 广播同一 JSON，本类绑 48995 被动收得到。
+ * UDP 没发现时兜底：/24 子网扫 TCP 48990，连上读 hello 确认是奇迹串流主机
  * （只读 hello 不鉴权，不消耗配对码、不触发鉴权锁定）。
  * 可取消；切后台由界面调用 stop()。
  */
@@ -47,7 +47,7 @@ final class HostScanner {
         void onDone(int foundCount, boolean cancelled);
     }
 
-    static final int DISCOVERY_PORT = 47995;
+    static final int DISCOVERY_PORT = 48995;
     private static final byte[] QUERY = "MIRACLE_DISCOVER".getBytes(StandardCharsets.UTF_8);
     private static final long LISTEN_MS = 6000;
     private static final long FALLBACK_AT_MS = 2500;
@@ -165,7 +165,7 @@ final class HostScanner {
         }
     }
 
-    /** 优先绑 47995（收得到主机周期广播），被占则退随机端口（只收查询回复）。 */
+    /** 优先绑 48995（收得到主机周期广播），被占则退随机端口（只收查询回复）。 */
     private DatagramSocket openSocket() throws Exception {
         try {
             DatagramSocket s = new DatagramSocket(null);
@@ -263,7 +263,7 @@ final class HostScanner {
         }
     }
 
-    /** 连 TCP 47990 读一行 hello，确认是奇迹串流主机才上报；不鉴权。 */
+    /** 连 TCP 48990 读一行 hello，确认是奇迹串流主机才上报；不鉴权。 */
     private void probeTcp(String ip) {
         try (Socket s = new Socket()) {
             LanNetwork.bind(s, ip);

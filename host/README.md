@@ -37,9 +37,9 @@ set GOOS=windows& set GOARCH=amd64& go build -o miracle-host.exe .
 
 1. ffmpeg 已内嵌在 `miracle-host.exe` 里，首次运行自动释放 `ffmpeg.exe` 与 `FFMPEG-LICENSE.txt` 到同目录，双击即用，无需手动下载。内嵌不可用时程序会自动下载 gyan.dev essentials 构建兜底。ffmpeg 为 GPLv3 构建（gyan.dev），以独立子进程调用，许可证随程序释放。
 2. 双击 `miracle-host.exe`。首次运行 Windows 防火墙弹窗，勾「专用网络」允许；
-   没弹窗或连不上时手动放行：入站 TCP 47990、UDP 47991/47992/47995。
+   没弹窗或连不上时手动放行：入站 TCP 48990、UDP 48991/48992/48995。
 3. 控制台显示本机 IP 与 6 位配对码；手机端填 IP + 配对码连接。
-   本机浏览器开 http://127.0.0.1:47996/ 也能看配对码与状态（仅本机）。
+   本机浏览器开 http://127.0.0.1:48996/ 也能看配对码与状态（仅本机）。
 4. 关窗口即停止。开机自启：把 exe 快捷方式放进
    `Win+R` → `shell:startup` 文件夹（ffmpeg.exe 保持同目录）。
 
@@ -56,7 +56,7 @@ set GOOS=windows& set GOARCH=amd64& go build -o miracle-host.exe .
 | `mic_sink` / `mic_device` | `pyaudio` / `CABLE Input` | 手机麦克风落点，见下 |
 | `gamepad_mode` | `auto` | auto=ViGEm 优先无则键鼠映射；`keyboard` 强制映射 |
 | `dry_run_power` | false | true 时关机/重启只演练（自测） |
-| 各 `*_port` | 47990/47991/47992/47995/47996 | 改端口需手机端同步 |
+| 各 `*_port` | 48990/48991/48992/48995/48996 | 改端口需手机端同步 |
 
 ## 系统声音（电脑→手机）现实路径
 
@@ -92,7 +92,7 @@ PCM 流本身变不成系统麦克风，必须写进虚拟声卡播放端，系�
 
 ## 公网直连
 
-路由器转发 TCP 47990、UDP 47991、UDP 47992 到电脑，手机填公网 IP/域名
+路由器转发 TCP 48990、UDP 48991、UDP 48992 到电脑，手机填公网 IP/域名
 （配 DDNS）。媒体回送以手机 ping 源地址为准，适配 NAT。
 无公网 IP（CGNAT）时直连不通，需中继方案（本版不含）。
 口令 HMAC 鉴权 + 失败锁定；但控制通道是明文 TCP，公网暴露时

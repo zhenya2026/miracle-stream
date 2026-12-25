@@ -32,6 +32,8 @@ const (
 	flagKeyframe    = 0x01
 	flagConfig      = 0x02
 	flagPing        = 0x80
+	flagParity      = 0x04 // XOR FEC 校验包：每 8 个分片一组，丢 1 片可恢复
+	fecGroupSize    = 8
 )
 
 type StreamParams struct {
@@ -84,6 +86,8 @@ type StreamManager struct {
 	cancel        context.CancelFunc
 	videoCancel   context.CancelFunc
 	lastIDR       time.Time
+	lastKeyframe  time.Time
+	paceNext      time.Time // UDP pacing 下一包最早发送时刻
 
 	frameID   atomic.Uint32
 	audioSeq  atomic.Uint32
@@ -163,8 +167,8 @@ func findFFmpeg(cfg Config) string {
 
 func encoderArgs(enc string, p StreamParams) []string {
 	br := fmt.Sprintf("%dk", p.BitrateKbps)
-	buf := fmt.Sprintf("%dk", max(250, p.BitrateKbps/2))
-	gop := fmt.Sprintf("%d", p.FPS*2)
+	buf := fmt.Sprintf("%dk", max(250, p.BitrateKbps/4)) // VBV 收紧，限制关键帧体积
+	gop := fmt.Sprintf("%d", p.FPS)                      // 1 秒一个自然关键帧，丢帧靠它恢复，不重启管线
 	common := []string{"-b:v", br, "-maxrate", br, "-bufsize", buf,
 		"-g", gop, "-bf", "0", "-profile:v", "high"}
 	switch enc {
@@ -420,13 +424,20 @@ func (s *StreamManager) runVideoOnce(ctx context.Context, ffmpeg, enc, capture s
 	return nil
 }
 
+// RequestIDR：不再为每个丢帧重启 ffmpeg 管线（重启有数百毫秒空窗+超大关键帧
+// 突发，正是每秒丢帧的恶性循环）。GOP 已设为 1 秒，自然关键帧很快到来；
+// 只有长时间没出关键帧（管线疑似卡住）才重启，且 5 秒节流合并请求。
 func (s *StreamManager) RequestIDR() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.running || time.Since(s.lastIDR) < time.Second {
+	if !s.running || time.Since(s.lastIDR) < 5*time.Second {
 		return
 	}
+	if !s.lastKeyframe.IsZero() && time.Since(s.lastKeyframe) < 3*time.Second {
+		return // 关键帧刚出过/马上自然来，忽略本次请求
+	}
 	s.lastIDR = time.Now()
+	log.Printf("长时间无关键帧，重启视频管线请求 IDR")
 	if s.videoCancel != nil {
 		s.videoCancel()
 	}
@@ -555,14 +566,44 @@ func (h *Host) mediaReadLoop(conn *net.UDPConn, kind string) {
 func (s *StreamManager) sendVideo(flags byte, frameID, tsMs uint32, au []byte) {
 	s.mu.Lock()
 	dst, session, maxFrag := s.videoDst, s.sessionID, s.params.MaxFrag
+	bitrateKbps := s.params.BitrateKbps
+	if flags&flagKeyframe != 0 {
+		s.lastKeyframe = time.Now()
+	}
 	s.mu.Unlock()
 	if dst == nil || session == 0 {
 		return // 手机还没 ping 登记，不推媒体
 	}
-	for _, pkt := range buildVideoPackets(session, flags, frameID, tsMs, au, maxFrag) {
+	// Pacing：整帧分片瞬间突发会冲爆 WiFi/手机接收缓冲导致随机丢片。
+	// 按码率*1.25 的速率匀速发包（每 4 包校准一次时钟），单帧最多摊开
+	// 约一帧间隔；落后超过 20ms 直接重置节奏，不累积延迟。
+	rate := float64(bitrateKbps) * 1000 / 8 * 1.25 // 字节/秒
+	if rate < 200_000 {
+		rate = 200_000
+	}
+	pkts := buildVideoPackets(session, flags, frameID, tsMs, au, maxFrag)
+	for i, pkt := range pkts {
+		if i > 0 && i%4 == 0 {
+			s.mu.Lock()
+			next := s.paceNext
+			s.mu.Unlock()
+			if wait := time.Until(next); wait > 0 {
+				if wait > 20*time.Millisecond {
+					wait = 20 * time.Millisecond
+				}
+				time.Sleep(wait)
+			}
+		}
 		if _, err := s.h.videoUDP.WriteToUDP(pkt, dst); err == nil {
 			s.bytesSent.Add(uint64(len(pkt)))
 		}
+		s.mu.Lock()
+		now := time.Now()
+		if s.paceNext.Before(now.Add(-20 * time.Millisecond)) {
+			s.paceNext = now
+		}
+		s.paceNext = s.paceNext.Add(time.Duration(float64(len(pkt)) / rate * float64(time.Second)))
+		s.mu.Unlock()
 	}
 }
 
@@ -575,7 +616,7 @@ func buildVideoPackets(session uint32, flags byte, frameID, tsMs uint32, au []by
 	if fragCount == 0 {
 		fragCount = 1
 	}
-	pkts := make([][]byte, 0, fragCount)
+	pkts := make([][]byte, 0, fragCount+fragCount/fecGroupSize+1)
 	for i := 0; i < fragCount; i++ {
 		start := i * maxFrag
 		end := min(start+maxFrag, len(au))
@@ -590,6 +631,37 @@ func buildVideoPackets(session uint32, flags byte, frameID, tsMs uint32, au []by
 		binary.LittleEndian.PutUint16(pkt[20:22], uint16(len(chunk)))
 		copy(pkt[videoHeaderLen:], chunk)
 		pkts = append(pkts, pkt)
+	}
+	// FEC：大帧（尤其关键帧）每 8 片发 1 个 XOR 校验包，手机端丢任意 1 片
+	// 即可恢复，避免关键帧因丢一片整帧作废导致黑屏等下一关键帧。
+	// 校验包头：flags|flagParity，frag_index=组号，20:22=校验负载长，
+	// 22:24=该组最后一片原始长度（恢复末片时截断用）。
+	if fragCount > fecGroupSize {
+		for g := 0; g*fecGroupSize < fragCount; g++ {
+			start := g * fecGroupSize
+			end := min(start+fecGroupSize, fragCount)
+			maxLen := 0
+			for i := start; i < end; i++ {
+				maxLen = max(maxLen, len(pkts[i])-videoHeaderLen)
+			}
+			parity := make([]byte, maxLen)
+			for i := start; i < end; i++ {
+				for j, b := range pkts[i][videoHeaderLen:] {
+					parity[j] ^= b
+				}
+			}
+			pkt := make([]byte, videoHeaderLen+maxLen)
+			pkt[0], pkt[1], pkt[2], pkt[3] = 'M', 'V', protocolVersion, flags|flagParity
+			binary.LittleEndian.PutUint32(pkt[4:8], session)
+			binary.LittleEndian.PutUint32(pkt[8:12], frameID)
+			binary.LittleEndian.PutUint16(pkt[12:14], uint16(g))
+			binary.LittleEndian.PutUint16(pkt[14:16], uint16(fragCount))
+			binary.LittleEndian.PutUint32(pkt[16:20], tsMs)
+			binary.LittleEndian.PutUint16(pkt[20:22], uint16(maxLen))
+			binary.LittleEndian.PutUint16(pkt[22:24], uint16(len(pkts[end-1])-videoHeaderLen))
+			copy(pkt[videoHeaderLen:], parity)
+			pkts = append(pkts, pkt)
+		}
 	}
 	return pkts
 }

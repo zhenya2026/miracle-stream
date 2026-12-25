@@ -363,7 +363,7 @@ final class StreamSession implements StreamControl {
     @Override
     public void requestIdrThrottled() {
         long now = System.currentTimeMillis();
-        if (now - lastIdrRequestMs < 1000) return;
+        if (now - lastIdrRequestMs < 3000) return; // IDR 节流 3 秒：频繁关键帧大包更易丢
         lastIdrRequestMs = now;
         if (controlConnected) {
             send(Protocol.MSG_REQUEST_IDR);

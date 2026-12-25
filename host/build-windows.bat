@@ -11,7 +11,7 @@ if %FFMPEG_SIZE% LSS 52428800 (
 set GOOS=windows
 set GOARCH=amd64
 set CGO_ENABLED=0
-go build -trimpath -ldflags="-s -w" -o miracle-host.exe .
+go build -trimpath -ldflags="-s -w -H windowsgui" -o miracle-host.exe .
 if errorlevel 1 (echo 编译失败 & pause & exit /b 1)
 echo 已生成 miracle-host.exe（已内嵌 ffmpeg，双击即用）
 pause

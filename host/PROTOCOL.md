@@ -7,13 +7,13 @@
 
 | 通道 | 端口 | 方向 | 内容 |
 |---|---|---|---|
-| TCP 控制 | 47990 | 双向 | NDJSON（一行一个 JSON，UTF-8，`\n` 结尾） |
-| UDP 视频 | 47991 | 电脑→手机 | H.264 AnnexB 分片，24B 小端头 |
-| UDP 音频 | 47992 | 电脑→手机 | Opus 裸帧，20B 小端头 |
-| UDP 发现 | 47995 | 双向 | 局域网发现（见下） |
-| HTTP 界面 | 47996 | 本机 | 仅 127.0.0.1，显示 IP/配对码/状态 |
+| TCP 控制 | 48990 | 双向 | NDJSON（一行一个 JSON，UTF-8，`\n` 结尾） |
+| UDP 视频 | 48991 | 电脑→手机 | H.264 AnnexB 分片，24B 小端头 |
+| UDP 音频 | 48992 | 电脑→手机 | Opus 裸帧，20B 小端头 |
+| UDP 发现 | 48995 | 双向 | 局域网发现（见下） |
+| HTTP 界面 | 48996 | 本机 | 仅 127.0.0.1，显示 IP/配对码/状态 |
 
-公网直连：路由器把 TCP 47990、UDP 47991、UDP 47992 转发到电脑，
+公网直连：路由器把 TCP 48990、UDP 48991、UDP 48992 转发到电脑，
 手机填公网 IP/域名即可（需公网 IP + DDNS；CGNAT 无公网 IP 时直连不通，
 需另想办法，本协议不含中继）。媒体回送地址以手机 ping 的源地址为准，
 天然适配 NAT 映射。
@@ -39,14 +39,14 @@
 手机→电脑 {"type":"start_stream","width":2340,"height":1080,"fps":60,"bitrate_kbps":14000,
            "video":{"codec":"h264","format":"annexb","max_frag_payload":1200},
            "audio":{"codec":"opus","sample_rate":48000,"channels":2,"frame_ms":10},
-           "client_udp_video_port":47993,"client_udp_audio_port":47994}
+           "client_udp_video_port":48993,"client_udp_audio_port":48994}
 电脑→手机 {"type":"stream_started","session_id":<非零u32>,"width":2340,"height":1080,
            "fps":60,"bitrate_kbps":14000,"encoder":"h264_amf","capture":"ddagrab",
            "audio":{"sample_rate":48000,"channels":2,"frame_ms":10,"device":"..."}}
 ```
 
 - `session_id` 电脑随机生成非零 uint32，写进每个 UDP 包头。
-- 手机随后从自己的 UDP socket 向 47991/47992 发 ping 包（flags bit7，
+- 手机随后从自己的 UDP socket 向 48991/48992 发 ping 包（flags bit7，
   带 session_id）；电脑把媒体回送到 ping 源地址，**收到正确 session 的
   ping 前不推媒体**。ping 周期重发即可刷新 NAT 映射/地址变化。
 - `{"type":"stop_stream"}` → 电脑回 `{"type":"stream_ended","reason":"已停止"}`。
@@ -125,13 +125,13 @@
 文件只进出共享目录顶层（默认 `~/MiracleStreamFiles`），文件名取 basename
 防路径穿越，同名自动加序号不覆盖，上传先写 `.part` 再改名。
 
-## 局域网发现（UDP 47995）
+## 局域网发现（UDP 48995）
 
 - 手机广播或单播发 `MIRACLE_DISCOVER` → 电脑单播回 JSON：
   `{"magic":"MIRACLE_STREAM","version":1,"name":主机名,"ips":[...],
-    "mac":"aa:bb:cc:dd:ee:ff","control_port":47990,"video_port":47991,"audio_port":47992}`
+    "mac":"aa:bb:cc:dd:ee:ff","control_port":48990,"video_port":48991,"audio_port":48992}`
   `mac` 为首个 up 非 loopback 网卡的 MAC（小写冒号格式），无可用网卡为空字符串。
-- 电脑每 3 秒向 255.255.255.255:47995 广播同一 JSON，手机被动监听亦可。
+- 电脑每 3 秒向 255.255.255.255:48995 广播同一 JSON，手机被动监听亦可。
 
 ## 前台窗口上报（按游戏自动切手柄布局）
 

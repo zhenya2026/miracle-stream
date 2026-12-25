@@ -10,7 +10,7 @@ android {
         applicationId 'com.miracle.stream'
         minSdk 26
         targetSdk 34
-        versionCode 26
+        versionCode 27
         versionName '2.6-single-fix'
     }
 

@@ -112,7 +112,7 @@ workflows:
           echo "内嵌 ffmpeg.exe 大小: $FFMPEG_SIZE 字节"
           [ "$FFMPEG_SIZE" -gt 52428800 ] || { echo "ffmpeg.exe 异常小，构建不可信"; exit 1; }
           cd host
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o ../miracle-host.exe .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H windowsgui" -o ../miracle-host.exe .
           cd ..
           test -s miracle-host.exe
           echo "miracle-host.exe 大小: $(wc -c < miracle-host.exe | tr -d ' ') 字节"

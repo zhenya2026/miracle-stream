@@ -60,18 +60,18 @@ import java.util.function.Supplier;
  * 同一台电脑两张卡都显示；文件/关机等自研专属功能在星核详情标注不可用。
  *
  * 两端自研协议端口（与 Protocol.java 对齐，改端口必须两端同步）：
- *   控制 TCP 47990：配对鉴权/输入/文件/剪贴板/麦克风/关机（与电脑小助手共用）。
- *   视频 UDP 47991、音频 UDP 47992：电脑→手机，手机先 ping 电脑据源地址回送。
- *   已发现 UDP 47995：手机广播 MIRACLE_DISCOVER、主机单播回复 JSON（名称+IP），
+ *   控制 TCP 48990：配对鉴权/输入/文件/剪贴板/麦克风/关机（与电脑小助手共用）。
+ *   视频 UDP 48991、音频 UDP 48992：电脑→手机，手机先 ping 电脑据源地址回送。
+ *   已发现 UDP 48995：手机广播 MIRACLE_DISCOVER、主机单播回复 JSON（名称+IP），
  *                   与 host/discovery.go 对齐；仅局域网，路由器不用转发。实现收在
  *                   HostScanner 内部，本界面只收 Callback 结果。
- * 5G/外网直连时路由器转发 TCP 47990 + UDP 47991 + UDP 47992 到电脑内网 IP。
+ * 5G/外网直连时路由器转发 TCP 48990 + UDP 48991 + UDP 48992 到电脑内网 IP。
  */
 public class MainActivity extends Activity {
-    static final int PORT_DISCOVERY_UDP = 47995; // 与 host/discovery.go 对齐
-    static final int PORT_CONTROL_TCP = 47990;
-    static final int PORT_VIDEO_UDP = 47991;
-    static final int PORT_AUDIO_UDP = 47992;
+    static final int PORT_DISCOVERY_UDP = 48995; // 与 host/discovery.go 对齐
+    static final int PORT_CONTROL_TCP = 48990;
+    static final int PORT_VIDEO_UDP = 48991;
+    static final int PORT_AUDIO_UDP = 48992;
     private static final int REQ_PICK_FILE = 71;
     // 浅色主题：浅灰背景 / 白卡片 / 深色字 / 蓝绿强调
     private static final int BG = Color.rgb(242, 245, 248);
@@ -747,7 +747,7 @@ public class MainActivity extends Activity {
         for (Runnable r : settingRefreshers) r.run();
     }
 
-    /** 网络测试：对已存的局域网/上次/远程地址逐个 TCP 连 47990 实测延迟。 */
+    /** 网络测试：对已存的局域网/上次/远程地址逐个 TCP 连 48990 实测延迟。 */
     private void runNetworkTest() {
         Map<String, String> targets = new LinkedHashMap<>(); // host -> 标签
         String lan = sp("route").getString("lanHost", "").trim();

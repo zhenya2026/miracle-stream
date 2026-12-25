@@ -20,7 +20,7 @@ import java.util.Properties;
  * （见 {@link Protocol} 与 host/PROTOCOL.md），不再连接星核/Sunshine。
  *
  * <ul>
- *   <li>{@link #serverInfo()}：TCP 47990 连上读 hello（不鉴权、不消耗配对码），
+ *   <li>{@link #serverInfo()}：TCP 48990 连上读 hello（不鉴权、不消耗配对码），
  *       确认对方是奇迹串流计算机端。</li>
  *   <li>{@link #pair(String)}：用计算机端显示的 6 位配对码（或持久口令）做
  *       HMAC 鉴权；主机用配对码鉴权成功会在 auth_ok 里下发持久口令 token
@@ -53,7 +53,7 @@ final class Probe {
         NotPairedException(String msg) { super(msg); }
     }
 
-    /** launch 组好的会话参数：sessionUrl 形如 miracle://host:47990?code=持久口令。 */
+    /** launch 组好的会话参数：sessionUrl 形如 miracle://host:48990?code=持久口令。 */
     static final class SessionParams {
         final String host;
         final String sessionUrl;

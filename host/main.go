@@ -26,11 +26,11 @@ import (
 
 const (
 	protocolVersion = 1
-	defaultControl  = 47990 // TCP 控制
-	defaultVideo    = 47991 // UDP 视频（A 路协议）
-	defaultAudio    = 47992 // UDP 音频（A 路协议）
-	defaultDiscover = 47995 // UDP 局域网发现（47993/47994 是手机端本地口）
-	defaultWeb      = 47996 // 本机网页界面（仅 127.0.0.1）
+	defaultControl  = 48990 // TCP 控制
+	defaultVideo    = 48991 // UDP 视频（A 路协议）
+	defaultAudio    = 48992 // UDP 音频（A 路协议）
+	defaultDiscover = 48995 // UDP 局域网发现（48993/48994 是手机端本地口）
+	defaultWeb      = 48996 // 本机网页界面（仅 127.0.0.1）
 )
 
 type Config struct {
@@ -83,7 +83,7 @@ func waitKey() {
 	_, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	if err != nil {
 		// stdin 不是终端（无输入）时至少停留一会儿让用户看清
-		time.Sleep(15 * time.Second)
+		time.Sleep(2 * time.Second) // 无控制台（托盘模式）不长时间挂住
 	}
 }
 
@@ -96,6 +96,7 @@ func fatalPause(format string, args ...any) {
 	fmt.Println(" 详细日志见同目录 miracle-host.log")
 	fmt.Println("==============================================")
 	log.Printf("启动失败：%s", msg)
+	fatalNotify(msg) // 无控制台时弹框提示，不静默退出
 	waitKey()
 	os.Exit(1)
 }
@@ -148,6 +149,21 @@ func loadConfig(path string) Config {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			log.Printf("配置文件解析失败（%v），按默认配置启动", err)
 			cfg = defaultConfig()
+		}
+	}
+	// 端口迁移：旧版 47990 段紧贴 Sunshine/星核端口段（47984/47989/47998/
+	// 47999/48000/48010），共存时冲突。旧默认端口自动迁到 48990 段，
+	// 用户自定义的其他端口不动。
+	for _, m := range []struct {
+		p        *int
+		old, new int
+	}{
+		{&cfg.ControlPort, 47990, 48990}, {&cfg.VideoPort, 47991, 48991},
+		{&cfg.AudioPort, 47992, 48992}, {&cfg.DiscoveryPort, 47995, 48995},
+		{&cfg.WebPort, 47996, 48996},
+	} {
+		if *m.p == m.old {
+			*m.p = m.new
 		}
 	}
 	if cfg.ShareDir == "" {
@@ -316,7 +332,11 @@ func main() {
 	captureFlag := flag.String("capture", "", "捕获 auto|ddagrab|gdigrab|testsrc")
 	shareFlag := flag.String("share-dir", "", "文件传输目录")
 	dryPower := flag.Bool("dry-run-power", false, "电源操作仅模拟执行，不实际关机或重启")
+	consoleFlag := flag.Bool("console", false, "显示控制台窗口（默认托盘常驻，无终端窗口）")
 	flag.Parse()
+	if *consoleFlag {
+		showConsole()
+	}
 
 	cfgPath := *cfgFlag
 	if cfgPath == "" {
@@ -350,7 +370,7 @@ func main() {
 	h.input = NewInputInjector(h)
 	h.stream = NewStreamManager(h)
 
-	// UDP 媒体口：视频 47991 / 音频 47992 分开（A 路协议），
+	// UDP 媒体口：视频 48991 / 音频 48992 分开（A 路协议），
 	// 手机先 ping，主机把媒体回送到 ping 源地址，收到正确 session 前不推
 	for _, m := range []struct {
 		port int
@@ -362,6 +382,8 @@ func main() {
 		if err != nil {
 			fatalPause("%s UDP 端口 %d 被占用或无法监听（%v）。多半是主机程序已经在运行，请先关闭旧窗口；或修改 miracle-host.json 中的端口后重试", m.kind, m.port, err)
 		}
+		_ = conn.SetWriteBuffer(4 << 20) // 发送缓冲调大，配合 pacing 抗突发
+		_ = conn.SetReadBuffer(1 << 20)
 		*m.dst = conn
 		safeGo(m.kind+"媒体接收", func() { h.mediaReadLoop(conn, m.kind) })
 	}
@@ -398,5 +420,7 @@ func main() {
 	fmt.Printf(" 系统：%s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Println("==============================================")
 
-	select {} // 常驻；Ctrl+C / 关窗口退出
+	// 托盘常驻：无终端窗口，右键菜单（状态页/配对码/退出），双击打开状态页。
+	// 非 Windows 或托盘失败时退化为阻塞常驻。
+	runTray(h)
 }

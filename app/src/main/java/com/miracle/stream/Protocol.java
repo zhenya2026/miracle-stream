@@ -43,7 +43,7 @@ import javax.crypto.spec.SecretKeySpec;
  *            "bitrate_kbps":14000,
  *            "video":{"codec":"h264","format":"annexb","max_frag_payload":1200},
  *            "audio":{"codec":"opus","sample_rate":48000,"channels":2,"frame_ms":10},
- *            "client_udp_video_port":47993,"client_udp_audio_port":47994}
+ *            "client_udp_video_port":48993,"client_udp_audio_port":48994}
  * 电脑→手机 {"type":"stream_started","session_id":123456789,"width":2340,
  *            "height":1080,"fps":60,"bitrate_kbps":14000,
  *            "audio":{"sample_rate":48000,"channels":2,"frame_ms":10}}
@@ -94,14 +94,14 @@ final class Protocol {
     static final int VERSION = 1;
 
     /** TCP 控制端口，与电脑小助手共用（同一计算机端程序监听）。 */
-    static final int TCP_CONTROL_PORT = 47990;
+    static final int TCP_CONTROL_PORT = 48990;
     /** 计算机端 UDP 视频端口（手机向此端口发 ping，电脑向 ping 源回送视频）。 */
-    static final int UDP_VIDEO_PORT = 47991;
+    static final int UDP_VIDEO_PORT = 48991;
     /** 计算机端 UDP 音频端口（同上）。 */
-    static final int UDP_AUDIO_PORT = 47992;
+    static final int UDP_AUDIO_PORT = 48992;
     /** 手机端 UDP 本地首选端口（被占则随机，电脑以 ping 源为准，不依赖此值）。 */
-    static final int CLIENT_UDP_VIDEO_PORT = 47993;
-    static final int CLIENT_UDP_AUDIO_PORT = 47994;
+    static final int CLIENT_UDP_VIDEO_PORT = 48993;
+    static final int CLIENT_UDP_AUDIO_PORT = 48994;
 
     /** 单行 JSON 上限（与小助手一致，剪贴板大文本也够用）。 */
     static final int MAX_JSON_LINE = 4 * 1024 * 1024;
@@ -183,6 +183,7 @@ final class Protocol {
     static final int VIDEO_HEADER_LEN = 24;
     static final int AUDIO_HEADER_LEN = 20;
     static final int FLAG_KEYFRAME = 0x01;
+    static final int FLAG_PARITY = 0x04;
     static final int FLAG_CONFIG = 0x02;
     static final int FLAG_PING = 0x80;
 

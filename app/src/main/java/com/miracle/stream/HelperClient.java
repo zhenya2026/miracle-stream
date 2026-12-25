@@ -25,7 +25,7 @@ import javax.crypto.spec.SecretKeySpec;
 
 /**
  * 电脑主机小助手功能客户端（文件传输 / 剪贴板 / 手机麦克风 / 远程关机 / 隐私息屏），
- * 与串流共用同一计算机端程序、同一 TCP 端口 47990、同一口令 HMAC 鉴权，
+ * 与串流共用同一计算机端程序、同一 TCP 端口 48990、同一口令 HMAC 鉴权，
  * 协议见 host/PROTOCOL.md 与 Protocol.java。
  *
  * <p>路由：候选地址里局域网地址（私网 IP/.local）优先直连（同一 WiFi 高速），
@@ -99,7 +99,7 @@ final class HelperClient {
         }
     }
 
-    private static final int CONTROL_PORT = 47990;
+    private static final int CONTROL_PORT = 48990;
     private static final int LAN_CONNECT_TIMEOUT_MS = 2000;
     private static final int REMOTE_CONNECT_TIMEOUT_MS = 6000;
     private static final int IO_TIMEOUT_MS = 30000;
