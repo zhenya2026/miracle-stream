@@ -63,7 +63,7 @@ import java.util.Locale;
  * 自研（StreamSession）与星核（GsStreamSession）都走 {@link StreamControl} 接口，
  * EXTRA_MODE="gs" 为星核。星核模式下手柄/编辑键位、麦克风、文件互传、剪贴板、
  * 配对口令、远程关机/重启、声音不可用（菜单按钮带 ✕，点了弹说明不执行假动作）。
- * 2340x1080 等比铺满不变形；顶部状态提示（协商中/等待第一帧/已出画面+帧率包数），
+ * 2340x1080 完整等比显示不裁切不变形；顶部状态提示（协商中/等待第一帧/已出画面+帧率包数），
  * 退出按钮/返回键干净退出，切后台（onPause）立即断开防发热。
  */
 public class StreamActivity extends Activity {
@@ -134,10 +134,7 @@ public class StreamActivity extends Activity {
     private volatile boolean micOn;
     private AudioRecord audioRecord;
     private Thread micThread;
-    // 画面模式：0=完整显示不裁内容（默认） 1=微铺满轻裁 2=铺满全裁（去主机黑边）
-    private int displayMode;
-    private static final float[] CROP_FACTORS = {1.0f, 1.10f, 1.22f};
-    private static final String[] DISPLAY_LABELS = {"完整", "微铺满", "铺满"};
+    // 画面：只保留完整模式，等比显示不裁切（用户定版）
     // 鼠标速度档：默认中档 0.8（旧版 1.6 太快，用户反馈）
     private int mouseSpeedIdx = 1;
     private static final float[] MOUSE_SPEEDS = {0.5f, 0.8f, 1.2f};
@@ -150,7 +147,6 @@ public class StreamActivity extends Activity {
     private boolean keyboardOpen;
     private int stickyModifiers; // Shift1 Ctrl2 Alt4 Meta8
     private final java.util.Map<Integer, Button> modifierButtons = new java.util.HashMap<>();
-    private Button displayButton;
     private Button mouseSpeedButton;
     private Button fpsButton;
     private Button bitrateButton;
@@ -193,8 +189,6 @@ public class StreamActivity extends Activity {
         appTitle = getIntent().getStringExtra(EXTRA_APP_TITLE);
         if (appTitle == null) appTitle = "";
         SharedPreferences prefs = getSharedPreferences("stream", MODE_PRIVATE);
-        displayMode = prefs.getInt("displayMode", 0); // 默认完整，不裁内容
-        if (displayMode < 0 || displayMode > 2) displayMode = 0;
         mouseSpeedIdx = prefs.getInt("mouseSpeedIdx", 1);
         if (mouseSpeedIdx < 0 || mouseSpeedIdx > 2) mouseSpeedIdx = 1;
         inputMode = prefs.getInt("inputMode", MODE_MOUSE);
@@ -244,14 +238,13 @@ public class StreamActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER));
 
-        // 等比铺满：SurfaceView 尺寸按 2340:1080 比例塞进屏幕，不拉伸变形
+        // 完整模式：SurfaceView 按 2340:1080 等比塞进屏幕，不裁切、不拉伸，黑边居中
         root.addOnLayoutChangeListener((v, left, top, right, bottom,
                                         oldLeft, oldTop, oldRight, oldBottom) -> {
             int w = right - left;
             int h = bottom - top;
             if (w <= 0 || h <= 0) return;
-            float scale = Math.min(w / (float) WIDTH, h / (float) HEIGHT)
-                    * CROP_FACTORS[displayMode];
+            float scale = Math.min(w / (float) WIDTH, h / (float) HEIGHT);
             int vw = Math.round(WIDTH * scale);
             int vh = Math.round(HEIGHT * scale);
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
@@ -303,8 +296,8 @@ public class StreamActivity extends Activity {
         menuPanel.addView(statusRow);
 
         LinearLayout row1 = menuRow();
-        modeButtons[MODE_MOUSE] = overlayButton("鼠标", v -> { setInputMode(MODE_MOUSE); pokeMenu(); });
-        modeButtons[MODE_TOUCH] = overlayButton("触控", v -> { setInputMode(MODE_TOUCH); pokeMenu(); });
+        modeButtons[MODE_MOUSE] = overlayButton("触控板", v -> { setInputMode(MODE_MOUSE); pokeMenu(); });
+        modeButtons[MODE_TOUCH] = overlayButton("触摸屏", v -> { setInputMode(MODE_TOUCH); pokeMenu(); });
         modeButtons[MODE_GAMEPAD] = overlayButton(gsMode ? "手柄✕" : "手柄", v -> {
             if (gsUnsupported("手柄")) return;
             setInputMode(MODE_GAMEPAD); pokeMenu();
@@ -328,17 +321,7 @@ public class StreamActivity extends Activity {
         menuPanel.addView(row1);
 
         LinearLayout row2 = menuRow();
-        displayButton = overlayButton("画面:" + DISPLAY_LABELS[displayMode], v -> {
-            displayMode = (displayMode + 1) % 3;
-            getSharedPreferences("stream", MODE_PRIVATE).edit()
-                    .putInt("displayMode", displayMode).apply();
-            displayButton.setText("画面:" + DISPLAY_LABELS[displayMode]);
-            rootLayout.requestLayout();
-            appendLog("画面模式=" + DISPLAY_LABELS[displayMode]
-                    + (displayMode == 0 ? "（完整显示，不裁内容）" : "（裁切倍率 " + CROP_FACTORS[displayMode] + "）"));
-            pokeMenu();
-        });
-        row2.addView(displayButton);
+        row2.addView(overlayButton("手势说明", v -> { showGestureHelp(); pokeMenu(); }));
         soundButton = overlayButton("", v -> {
             if (gsUnsupported("声音")) return;
             toggleMuted(); pokeMenu();
@@ -842,50 +825,112 @@ public class StreamActivity extends Activity {
 
     // ---------- 状态/日志/UI 小工具 ----------
 
-    // ---------- 触控/鼠标 ----------
+    // ---------- 触控/鼠标（Moonlight 原版手势） ----------
+    // 触控板模式：单指滑动移光标；单指轻点=左键；按住一指+第二指轻点=右键（双指轻点亦可）；
+    //   长按约0.5秒后滑动=按住左键拖拽（双击后按住滑动同样拖拽）；双指上下滑动=滚轮；
+    //   三指轻点=呼出/收起键盘。
+    // 触摸屏模式：点哪光标到哪并左键；点住滑动=拖拽；长按=右键；双指滑动=滚轮；三指轻点=键盘。
+    // 双模式（自研/星核）共用本状态机，走 StreamControl 接口。
     private float lastX, lastY, downX, downY;
     private long downMs;
     private boolean movedFar;
     private boolean leftDown;
     private float lastScrollY;
-    private boolean twoFinger;
+    private float scrollAccum;
+    private boolean scrolled;
+    private int maxPointers;
+    private boolean rightFired;
+    private boolean longPressFired;
+    private boolean ignoreGesture;
+    private int primaryPointerId = -1;
+    private long lastTapUpMs;
+    private float lastTapX, lastTapY;
     private long lastMoveSentMs;
     private float pendingDx, pendingDy;
+    private final Runnable longPressRunnable = () -> {
+        if (ignoreGesture || maxPointers != 1 || movedFar || session == null) return;
+        longPressFired = true;
+        if (inputMode == MODE_TOUCH) {
+            click(3); // 触摸屏长按=右键（左键未发出，不会误点）
+            appendLog("手势：触摸屏长按=右键");
+        } else {
+            session.mouseButton(true, 1); leftDown = true; // 触控板长按=按住左键，滑动即拖拽
+            appendLog("手势：触控板长按=按住左键拖拽");
+        }
+    };
 
     private boolean onStreamTouch(View view, MotionEvent e) {
         // 手柄模式锁定：覆盖层已吞触摸，这里再兜底，绝不触发鼠标/切模式
         if (inputMode == MODE_GAMEPAD) return true;
         if (session == null) return true;
         int action = e.getActionMasked();
-        float x = e.getX(), y = e.getY();
         switch (action) {
-            case MotionEvent.ACTION_DOWN:
-                // 点屏幕上边缘呼出菜单（不发给电脑）
+            case MotionEvent.ACTION_DOWN: {
+                float x = e.getX(), y = e.getY();
+                // 点屏幕上边缘呼出菜单（不发给电脑，整段手势忽略）
                 if (y < dp(28)) {
+                    ignoreGesture = true;
                     setMenuVisible(true);
                     return true;
                 }
+                ignoreGesture = false;
                 downX = lastX = x; downY = lastY = y;
                 downMs = System.currentTimeMillis();
-                movedFar = false; twoFinger = false;
+                movedFar = false; scrolled = false; rightFired = false;
+                longPressFired = false; maxPointers = 1; scrollAccum = 0;
+                primaryPointerId = e.getPointerId(0);
+                handler.removeCallbacks(longPressRunnable);
+                handler.postDelayed(longPressRunnable, 500);
                 if (inputMode == MODE_TOUCH) {
-                    sendAbs(x, y);
+                    sendAbs(x, y); // 点哪到哪；左键等轻点松开或拖动开始再发，长按走右键
+                } else if (downMs - lastTapUpMs < 350
+                        && Math.abs(x - lastTapX) + Math.abs(y - lastTapY) < dp(48)) {
+                    // 双击后按住：立即按住左键，滑动拖拽；快速松开即第二次点击（双击）
+                    handler.removeCallbacks(longPressRunnable);
                     session.mouseButton(true, 1); leftDown = true;
+                    longPressFired = true;
                 }
                 break;
-            case MotionEvent.ACTION_POINTER_DOWN:
-                twoFinger = true;
-                lastScrollY = (e.getY(0) + e.getY(1)) / 2f;
-                if (leftDown) { session.mouseButton(false, 1); leftDown = false; }
+            }
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                if (ignoreGesture) return true;
+                maxPointers = Math.max(maxPointers, e.getPointerCount());
+                handler.removeCallbacks(longPressRunnable);
+                if (e.getPointerCount() >= 2) {
+                    lastScrollY = centroidY(e);
+                }
                 break;
-            case MotionEvent.ACTION_MOVE:
-                if (twoFinger && e.getPointerCount() >= 2) {
-                    float cy = (e.getY(0) + e.getY(1)) / 2f;
-                    int amount = Math.round((cy - lastScrollY) * 2f);
-                    if (amount != 0) { session.mouseScroll(amount); lastScrollY = cy; }
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (ignoreGesture) return true;
+                if (e.getPointerCount() >= 2) {
+                    if (maxPointers < 3) { // 三指手势不滚动
+                        float cy = centroidY(e);
+                        scrollAccum += (cy - lastScrollY) * 2f;
+                        lastScrollY = cy;
+                        int amount = (int) scrollAccum;
+                        if (amount != 0) {
+                            session.mouseScroll(amount);
+                            scrollAccum -= amount;
+                            if (Math.abs(amount) >= 8) scrolled = true;
+                        }
+                    }
                     break;
                 }
-                if (Math.abs(x - downX) + Math.abs(y - downY) > 24) movedFar = true;
+                int idx = e.findPointerIndex(primaryPointerId);
+                if (idx < 0) idx = 0;
+                float x = e.getX(idx), y = e.getY(idx);
+                if (Math.abs(x - downX) + Math.abs(y - downY) > dp(12)) {
+                    if (!movedFar) {
+                        movedFar = true;
+                        handler.removeCallbacks(longPressRunnable);
+                        // 触摸屏点住滑动=拖拽：移动开始才按下左键
+                        if (inputMode == MODE_TOUCH && !leftDown && !longPressFired) {
+                            sendAbs(downX, downY);
+                            session.mouseButton(true, 1); leftDown = true;
+                        }
+                    }
+                }
                 if (inputMode == MODE_TOUCH) {
                     sendAbs(x, y);
                 } else {
@@ -903,30 +948,79 @@ public class StreamActivity extends Activity {
                 }
                 lastX = x; lastY = y;
                 break;
+            }
+            case MotionEvent.ACTION_POINTER_UP: {
+                if (ignoreGesture) return true;
+                // 按住一指、第二指轻点=右键（Moonlight 原版）；双指同落同起在 ACTION_UP 处理
+                long held = System.currentTimeMillis() - downMs;
+                if (maxPointers == 2 && !scrolled && !rightFired && held < 600) {
+                    click(3);
+                    rightFired = true;
+                    appendLog("手势：按住+第二指轻点=右键");
+                }
+                break;
+            }
             case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
+            case MotionEvent.ACTION_CANCEL: {
+                handler.removeCallbacks(longPressRunnable);
+                if (ignoreGesture) { ignoreGesture = false; break; }
                 if (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1) {
                     session.mouseMoveRel(Math.round(pendingDx), Math.round(pendingDy));
                 }
                 pendingDx = 0; pendingDy = 0;
+                boolean wasLeftDown = leftDown;
                 if (leftDown) { session.mouseButton(false, 1); leftDown = false; }
                 long held = System.currentTimeMillis() - downMs;
-                if (!twoFinger && !movedFar && action == MotionEvent.ACTION_UP) {
-                    if (inputMode == MODE_TOUCH) {
-                        if (held >= 500) click(3); // 绝对模式长按=右键（左键已在按下时发出，补右键）
-                    } else if (held >= 500) {
-                        click(3); // 长按右键
-                    } else {
-                        click(1); // 轻点左键
+                if (action != MotionEvent.ACTION_UP) break;
+                if (maxPointers >= 3) {
+                    // 三指轻点=键盘（Moonlight 原版，非中键）
+                    if (!scrolled && held < 600) {
+                        setKeyboardOpen(!keyboardOpen);
+                        appendLog("手势：三指轻点=" + (keyboardOpen ? "呼出键盘" : "收起键盘"));
                     }
-                } else if (twoFinger && !movedFar && held < 300
-                        && action == MotionEvent.ACTION_UP) {
-                    click(3); // 双指轻点右键
+                } else if (maxPointers == 2) {
+                    if (!rightFired && !scrolled && held < 400) {
+                        click(3); // 双指轻点=右键（兼容手势）
+                        appendLog("手势：双指轻点=右键");
+                    }
+                } else if (!movedFar && !longPressFired && !wasLeftDown && held < 500) {
+                    click(1); // 单指轻点=左键（触摸屏已先把光标移到点处）
+                    lastTapUpMs = System.currentTimeMillis();
+                    lastTapX = downX; lastTapY = downY;
                 }
-                twoFinger = false;
+                maxPointers = 0;
                 break;
+            }
         }
         return true;
+    }
+
+    private float centroidY(MotionEvent e) {
+        float sum = 0;
+        for (int i = 0; i < e.getPointerCount(); i++) sum += e.getY(i);
+        return sum / e.getPointerCount();
+    }
+
+    private void showGestureHelp() {
+        new AlertDialog.Builder(this)
+                .setTitle("手势说明（Moonlight 原版）")
+                .setMessage("【触控板】\n"
+                        + "单指滑动：移动光标\n"
+                        + "单指轻点：左键\n"
+                        + "按住一指 + 第二指轻点：右键（双指轻点也可以）\n"
+                        + "长按约0.5秒后滑动：按住左键拖拽\n"
+                        + "双击后按住滑动：拖拽\n"
+                        + "双指上下滑动：滚轮滚动\n"
+                        + "三指轻点：呼出/收起键盘\n\n"
+                        + "【触摸屏】\n"
+                        + "轻点：光标到该处并左键\n"
+                        + "点住滑动：拖拽\n"
+                        + "长按：右键\n"
+                        + "双指上下滑动：滚轮滚动\n"
+                        + "三指轻点：呼出/收起键盘\n\n"
+                        + "画面为完整等比显示，不裁切。")
+                .setPositiveButton("知道了", null)
+                .show();
     }
 
     private void click(int button) {
@@ -1022,8 +1116,8 @@ public class StreamActivity extends Activity {
         }
         appendLog("输入模式=" + (mode == MODE_GAMEPAD
                 ? "虚拟手柄（已锁定，点按键外不切键鼠；☰呼出菜单切换）"
-                : mode == MODE_TOUCH ? "绝对触控（点哪到哪）"
-                : "鼠标相对（滑动移光标，轻点左键，长按右键，双指滚动）"));
+                : mode == MODE_TOUCH ? "触摸屏（点哪到哪，长按右键，三指轻点键盘）"
+                : "触控板（滑动移光标，轻点左键，按住+第二指轻点右键，长按拖拽，双指滚动，三指轻点键盘）"));
     }
 
     private void toggleMuted() {
