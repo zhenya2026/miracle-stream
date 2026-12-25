@@ -174,11 +174,11 @@ final class GsHostScanner {
                 public void onStopDiscoveryFailed(String serviceType, int errorCode) {
                 }
             };
-            android.net.Network wifi = LanNetwork.wifiNetwork();
-            if (wifi != null && android.os.Build.VERSION.SDK_INT >= 34) {
+            android.net.Network wifiNet = LanNetwork.wifiNetwork();
+            if (wifiNet != null && android.os.Build.VERSION.SDK_INT >= 34) {
                 // Android 14+ 可指定 mDNS 走 WiFi 物理网络，绕过 VPN
                 nsdManager.discoverServices("_nvstream._tcp",
-                        NsdManager.PROTOCOL_DNS_SD, wifi,
+                        NsdManager.PROTOCOL_DNS_SD, wifiNet,
                         Runnable::run, discoveryListener);
             } else {
                 nsdManager.discoverServices("_nvstream._tcp",

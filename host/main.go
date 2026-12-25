@@ -346,6 +346,7 @@ func main() {
 	hostname, _ := os.Hostname()
 	h := &Host{cfg: cfg, cfgPath: cfgPath, name: hostname,
 		fails: make(map[string]*failInfo)}
+	killOldInstances(cfg) // 单实例：双击新版自动结束旧进程
 	h.input = NewInputInjector(h)
 	h.stream = NewStreamManager(h)
 
