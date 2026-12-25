@@ -1,0 +1,74 @@
+workflows:
+  miracle-stream-debug:
+    name: Miracle Stream Debug
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      java: 21
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: '*'
+          include: true
+    scripts:
+      - name: 选择 JDK 21
+        script: |
+          set -euo pipefail
+          if /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
+            export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+          fi
+          java -version
+      - name: 安装 Android SDK platform 34
+        script: |
+          set -euo pipefail
+          if /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
+            export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+          fi
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}"
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/tools/bin/sdkmanager" \
+            "$(command -v sdkmanager || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "找不到 sdkmanager，SDK_ROOT=$SDK_ROOT"
+            exit 1
+          fi
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;34.0.0"
+          echo "sdk.dir=$SDK_ROOT" > local.properties
+      - name: 编译 debug 包
+        script: |
+          set -euo pipefail
+          if /usr/libexec/java_home -v 21 >/dev/null 2>&1; then
+            export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+          fi
+          if [ -x ./gradlew ]; then
+            ./gradlew :app:assembleDebug --stacktrace
+          else
+            # 仓库未带 wrapper 时下载 Gradle 8.7（与 AGP 8.5.2 匹配）
+            GRADLE_VERSION=8.7
+            curl -fsSL -o /tmp/gradle.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+            unzip -q -o /tmp/gradle.zip -d /tmp
+            "/tmp/gradle-${GRADLE_VERSION}/bin/gradle" :app:assembleDebug --stacktrace
+          fi
+      - name: 校验产物
+        script: |
+          set -euo pipefail
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          SIZE=$(wc -c < "$APK" | tr -d ' ')
+          echo "APK: $APK 大小: $SIZE 字节"
+          # 探针零依赖，APK 本就小；只校验不是空包/截断包
+          if [ "$SIZE" -lt 10240 ]; then
+            echo "APK 异常小，构建不可信"
+            exit 1
+          fi
+    artifacts:
+      - app/build/outputs/apk/debug/*.apk
