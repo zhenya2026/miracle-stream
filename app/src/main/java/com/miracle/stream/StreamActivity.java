@@ -277,11 +277,17 @@ public class StreamActivity extends Activity {
         root.addView(gamepadOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 菜单面板：默认隐藏（出画面后自动收起），悬浮按钮/点屏幕上边缘呼出，4 秒无操作自动隐藏
+        // 菜单面板：半透明圆角浮动面板（非全屏色块），分组排版；默认隐藏，4 秒无操作自动收起
         menuPanel = new LinearLayout(this);
         menuPanel.setOrientation(LinearLayout.VERTICAL);
-        menuPanel.setBackgroundColor(Color.argb(190, 8, 10, 14));
-        menuPanel.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable menuBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.argb(225, 24, 33, 47), Color.argb(225, 14, 20, 29)});
+        menuBg.setCornerRadius(dp(24));
+        menuBg.setStroke(dp(1), Color.argb(120, 90, 110, 140));
+        menuPanel.setBackground(menuBg);
+        menuPanel.setElevation(dp(10));
+        menuPanel.setPadding(dp(16), dp(12), dp(16), dp(14));
 
         LinearLayout statusRow = new LinearLayout(this);
         statusRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -292,20 +298,21 @@ public class StreamActivity extends Activity {
         statusView.setText(sessionStatus);
         statusRow.addView(statusView, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        statusRow.addView(overlayButton("收起", v -> setMenuVisible(false)));
+        statusRow.addView(overlayButton("收起 ▴", v -> setMenuVisible(false)));
         menuPanel.addView(statusRow);
 
+        menuPanel.addView(menuGroupLabel("操作方式"));
         LinearLayout row1 = menuRow();
-        modeButtons[MODE_MOUSE] = overlayButton("触控板", v -> { setInputMode(MODE_MOUSE); pokeMenu(); });
-        modeButtons[MODE_TOUCH] = overlayButton("触摸屏", v -> { setInputMode(MODE_TOUCH); pokeMenu(); });
-        modeButtons[MODE_GAMEPAD] = overlayButton(gsMode ? "手柄✕" : "手柄", v -> {
+        modeButtons[MODE_MOUSE] = overlayButton("🖱 鼠标", v -> { setInputMode(MODE_MOUSE); pokeMenu(); });
+        modeButtons[MODE_TOUCH] = overlayButton("👆 触摸", v -> { setInputMode(MODE_TOUCH); pokeMenu(); });
+        modeButtons[MODE_GAMEPAD] = overlayButton(gsMode ? "🎮 手柄✕" : "🎮 手柄", v -> {
             if (gsUnsupported("手柄")) return;
             setInputMode(MODE_GAMEPAD); pokeMenu();
         });
         row1.addView(modeButtons[MODE_MOUSE]);
         row1.addView(modeButtons[MODE_TOUCH]);
         row1.addView(modeButtons[MODE_GAMEPAD]);
-        row1.addView(overlayButton(gsMode ? "编辑键位✕" : "编辑键位", v -> {
+        row1.addView(overlayButton(gsMode ? "手柄按键✕" : "手柄按键", v -> {
             if (gsUnsupported("编辑键位")) return;
             setInputMode(MODE_GAMEPAD);
             gamepadOverlay.setEditMode(true);
@@ -313,15 +320,16 @@ public class StreamActivity extends Activity {
             floatButton.setVisibility(View.GONE); // 别挡编辑模式右上「完成」
             Toast.makeText(this, "拖动按键改位置，点右上「完成」保存", Toast.LENGTH_LONG).show();
         }));
-        row1.addView(overlayButton("键盘", v -> {
+        row1.addView(overlayButton("⌨ 键盘", v -> {
             setMenuVisible(false);
             setKeyboardOpen(!keyboardOpen);
         }));
         equalizeRow(row1);
         menuPanel.addView(row1);
 
+        menuPanel.addView(menuGroupLabel("声音和工具"));
         LinearLayout row2 = menuRow();
-        row2.addView(overlayButton("手势说明", v -> { showGestureHelp(); pokeMenu(); }));
+        row2.addView(overlayButton("操作说明", v -> { showGestureHelp(); pokeMenu(); }));
         soundButton = overlayButton("", v -> {
             if (gsUnsupported("声音")) return;
             toggleMuted(); pokeMenu();
@@ -332,44 +340,34 @@ public class StreamActivity extends Activity {
             toggleMic(); pokeMenu();
         });
         row2.addView(micButton);
-        mouseSpeedButton = overlayButton("鼠标速度:" + MOUSE_SPEED_LABELS[mouseSpeedIdx], v -> {
+        mouseSpeedButton = overlayButton("光标速度:" + MOUSE_SPEED_LABELS[mouseSpeedIdx], v -> {
             mouseSpeedIdx = (mouseSpeedIdx + 1) % 3;
             getSharedPreferences("stream", MODE_PRIVATE).edit()
                     .putInt("mouseSpeedIdx", mouseSpeedIdx).apply();
-            mouseSpeedButton.setText("鼠标速度:" + MOUSE_SPEED_LABELS[mouseSpeedIdx]);
-            appendLog("鼠标速度=" + MOUSE_SPEED_LABELS[mouseSpeedIdx] + "（倍率 " + MOUSE_SPEEDS[mouseSpeedIdx] + "）");
+            mouseSpeedButton.setText("光标速度:" + MOUSE_SPEED_LABELS[mouseSpeedIdx]);
+            appendLog("光标速度=" + MOUSE_SPEED_LABELS[mouseSpeedIdx] + "（倍率 " + MOUSE_SPEEDS[mouseSpeedIdx] + "）");
             pokeMenu();
         });
         row2.addView(mouseSpeedButton);
         equalizeRow(row2);
         menuPanel.addView(row2);
 
+        menuPanel.addView(menuGroupLabel("画面"));
         LinearLayout row3 = menuRow();
-        fpsButton = overlayButton(fpsLabel(), v -> {
-            int[] opts = {30, 60, 90, 120, 144};
-            int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
-            int next = opts[0];
-            for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
-            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("fps", next).apply();
-            fpsButton.setText(fpsLabel());
-            Toast.makeText(this, "帧率已改 " + next + "，退出重连后生效", Toast.LENGTH_SHORT).show();
-            appendLog("帧率设置=" + next + "（重连生效，协议协商时定）");
+        fpsButton = overlayButton(presetLabel(), v -> {
+            int cur = currentPresetIdx();
+            int next = (cur + 1) % MainActivity.PRESET_NAMES.length;
+            getSharedPreferences("stream", MODE_PRIVATE).edit()
+                    .putInt("fps", MainActivity.PRESET_FPS[next])
+                    .putInt("bitrate", MainActivity.PRESET_BR[next]).apply();
+            fpsButton.setText(presetLabel());
+            Toast.makeText(this, "画面效果已改「" + MainActivity.PRESET_NAMES[next]
+                    + "」，断开重连后生效", Toast.LENGTH_SHORT).show();
+            appendLog("画面效果=" + MainActivity.PRESET_NAMES[next] + "（重连生效）");
             pokeMenu();
         });
         row3.addView(fpsButton);
-        bitrateButton = overlayButton(bitrateLabel(), v -> {
-            int[] opts = {0, 8000, 14000, 30000};
-            int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
-            int next = opts[0];
-            for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
-            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("bitrate", next).apply();
-            bitrateButton.setText(bitrateLabel());
-            Toast.makeText(this, "画质/带宽已改，退出重连后生效", Toast.LENGTH_SHORT).show();
-            appendLog("画质/带宽设置=" + bitrateLabel() + "（重连生效，协议协商时定）");
-            pokeMenu();
-        });
-        row3.addView(bitrateButton);
-        row3.addView(overlayButton(gsMode ? "文件互传✕" : "文件互传", v -> {
+        row3.addView(overlayButton(gsMode ? "传文件✕" : "传文件", v -> {
             if (gsUnsupported("文件互传")) return;
             setMenuVisible(false); showFileDialog();
         }));
@@ -381,33 +379,37 @@ public class StreamActivity extends Activity {
         equalizeRow(row3);
         menuPanel.addView(row3);
 
+        menuPanel.addView(menuGroupLabel("更多"));
         LinearLayout row4 = menuRow();
-        row4.addView(overlayButton(gsMode ? "配对口令✕" : "配对口令", v -> {
-            if (gsUnsupported("配对口令")) return;
+        row4.addView(overlayButton(gsMode ? "配对码✕" : "配对码", v -> {
+            if (gsUnsupported("配对码")) return;
             setMenuVisible(false); showTokenDialog();
         }));
-        row4.addView(overlayButton(gsMode ? "远程关机✕" : "远程关机", v -> {
-            if (gsUnsupported("远程关机")) return;
+        row4.addView(overlayButton(gsMode ? "关电脑✕" : "关电脑", v -> {
+            if (gsUnsupported("关电脑")) return;
             setMenuVisible(false); confirmPower("shutdown", "关机");
         }));
-        row4.addView(overlayButton(gsMode ? "远程重启✕" : "远程重启", v -> {
-            if (gsUnsupported("远程重启")) return;
+        row4.addView(overlayButton(gsMode ? "重启电脑✕" : "重启电脑", v -> {
+            if (gsUnsupported("重启电脑")) return;
             setMenuVisible(false); confirmPower("restart", "重启");
         }));
-        row4.addView(overlayButton("日志", v -> {
+        row4.addView(overlayButton("问题日志", v -> {
             boolean show = logPanel.getVisibility() != View.VISIBLE;
             logPanel.setVisibility(show ? View.VISIBLE : View.GONE);
             pokeMenu();
         }));
-        row4.addView(overlayButton("退出", v -> stopAndFinish(true)));
+        row4.addView(overlayButton("断开", v -> stopAndFinish(true)));
         equalizeRow(row4);
         menuPanel.addView(row4);
 
         ScrollView menuScroll = new ScrollView(this);
+        menuScroll.setVerticalScrollBarEnabled(false);
         menuScroll.addView(menuPanel);
-        root.addView(menuScroll, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams menuLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP));
+                Gravity.TOP);
+        menuLp.setMargins(dp(14), dp(12), dp(14), 0);
+        root.addView(menuScroll, menuLp);
         menuScroll.setVisibility(View.VISIBLE);
         menuPanel.setTag(menuScroll);
 
@@ -433,7 +435,11 @@ public class StreamActivity extends Activity {
         // 日志面板（高级区，验收复制用）
         logPanel = new LinearLayout(this);
         logPanel.setOrientation(LinearLayout.VERTICAL);
-        logPanel.setBackgroundColor(Color.argb(200, 10, 12, 16));
+        GradientDrawable logBg = new GradientDrawable();
+        logBg.setColor(Color.argb(230, 14, 20, 29));
+        logBg.setCornerRadius(dp(20));
+        logBg.setStroke(dp(1), Color.argb(100, 90, 110, 140));
+        logPanel.setBackground(logBg);
         logPanel.setPadding(dp(12), dp(8), dp(12), dp(8));
         logPanel.setVisibility(View.GONE);
         Button copyLog = overlayButton("复制日志", v -> {
@@ -1110,8 +1116,16 @@ public class StreamActivity extends Activity {
         }
         for (int i = 0; i < modeButtons.length; i++) {
             if (modeButtons[i] != null) {
-                modeButtons[i].setBackgroundColor(i == mode
-                        ? Color.argb(220, 22, 140, 70) : Color.argb(90, 60, 70, 62));
+                GradientDrawable chip = i == mode
+                        ? new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                                new int[]{Color.rgb(45, 212, 191), Color.rgb(16, 140, 96)})
+                        : new GradientDrawable();
+                if (i != mode) {
+                    chip.setColor(Color.argb(140, 44, 57, 76));
+                    chip.setStroke(dp(1), Color.argb(90, 110, 130, 160));
+                }
+                chip.setCornerRadius(dp(999));
+                modeButtons[i].setBackground(chip);
             }
         }
         appendLog("输入模式=" + (mode == MODE_GAMEPAD
@@ -1130,10 +1144,10 @@ public class StreamActivity extends Activity {
 
     private void refreshMenuLabels() {
         String mark = gsMode ? "✕" : ""; // 星核不支持项带 ✕，点了弹说明
-        if (soundButton != null) soundButton.setText((muted ? "声音:关" : "声音:开") + mark);
-        if (micButton != null) micButton.setText((micOn ? "麦克风:开" : "麦克风:关") + mark);
+        if (soundButton != null) soundButton.setText((muted ? "🔇 声音:关" : "🔊 声音:开") + mark);
+        if (micButton != null) micButton.setText((micOn ? "🎤 麦克风:开" : "🎤 麦克风:关") + mark);
         if (clipboardButton != null) {
-            clipboardButton.setText((clipboardAuto ? "剪贴板:自动" : "剪贴板") + mark);
+            clipboardButton.setText((clipboardAuto ? "📋 剪贴板:自动" : "📋 剪贴板") + mark);
         }
     }
 
@@ -1553,8 +1567,7 @@ public class StreamActivity extends Activity {
     private void equalizeRow(LinearLayout row) {
         for (int i = 0; i < row.getChildCount(); i++) {
             View child = row.getChildAt(i);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1f);
             if (i > 0) lp.leftMargin = dp(8);
             child.setLayoutParams(lp);
         }
@@ -1576,13 +1589,26 @@ public class StreamActivity extends Activity {
         handler.postDelayed(hideMenuRunnable, 4000);
     }
 
-    private String fpsLabel() {
-        return "帧率:" + getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
+    private int currentPresetIdx() {
+        int fps = getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
+        int br = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
+        for (int i = 0; i < MainActivity.PRESET_NAMES.length; i++) {
+            if (MainActivity.PRESET_FPS[i] == fps && MainActivity.PRESET_BR[i] == br) return i;
+        }
+        return 1; // 对不上档位按均衡显示，点一下切到清晰并落档
     }
 
-    private String bitrateLabel() {
-        int br = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
-        return br == 0 ? "画质:自动" : "画质:" + (br / 1000) + "M";
+    private String presetLabel() {
+        return "画面效果:" + MainActivity.PRESET_NAMES[currentPresetIdx()];
+    }
+
+    private TextView menuGroupLabel(String s) {
+        TextView label = new TextView(this);
+        label.setText(s);
+        label.setTextSize(12);
+        label.setTextColor(Color.argb(200, 154, 168, 188));
+        label.setPadding(dp(4), dp(10), 0, 0);
+        return label;
     }
 
     private void setKeyboardOpen(boolean open) {
@@ -1771,10 +1797,14 @@ public class StreamActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setTextSize(14);
-        b.setTextColor(Color.WHITE);
+        b.setTextColor(Color.rgb(235, 240, 247));
         b.setAllCaps(false);
-        b.setBackgroundColor(Color.argb(120, 40, 90, 60));
-        b.setPadding(dp(14), dp(6), dp(14), dp(6));
+        GradientDrawable chip = new GradientDrawable();
+        chip.setColor(Color.argb(140, 44, 57, 76));
+        chip.setCornerRadius(dp(999));
+        chip.setStroke(dp(1), Color.argb(90, 110, 130, 160));
+        b.setBackground(chip);
+        b.setPadding(dp(14), dp(9), dp(14), dp(9));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(8);

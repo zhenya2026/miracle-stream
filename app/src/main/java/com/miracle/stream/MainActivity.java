@@ -50,13 +50,17 @@ public class MainActivity extends Activity {
     static final int PORT_CONTROL_TCP = 47990;
     static final int PORT_VIDEO_UDP = 47991;
     static final int PORT_AUDIO_UDP = 47992;
-    private static final int BG = Color.rgb(15, 17, 21);
-    private static final int CARD = Color.rgb(28, 32, 39);
-    private static final int CARD_LINE = Color.rgb(52, 58, 68);
-    private static final int TEXT = Color.rgb(240, 242, 245);
-    private static final int SUB = Color.rgb(160, 168, 180);
-    private static final int ACCENT = Color.rgb(46, 204, 113);
-    private static final int ACCENT_DARK = Color.rgb(22, 110, 62);
+    private static final int BG = Color.rgb(10, 14, 20);
+    private static final int CARD = Color.rgb(24, 31, 43);
+    private static final int CARD_LINE = Color.rgb(48, 61, 82);
+    private static final int TEXT = Color.rgb(243, 246, 250);
+    private static final int SUB = Color.rgb(154, 168, 188);
+    private static final int ACCENT = Color.rgb(52, 211, 153);
+    private static final int ACCENT_DARK = Color.rgb(16, 140, 96);
+    // 人话画质档：流畅/均衡/清晰，一键同时定帧率+码率，小白不用懂参数
+    static final String[] PRESET_NAMES = {"流畅", "均衡", "清晰"};
+    static final int[] PRESET_FPS = {60, 90, 120};
+    static final int[] PRESET_BR = {8000, 14000, 30000};
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Set<String> seenIps = new HashSet<>();
@@ -86,6 +90,9 @@ public class MainActivity extends Activity {
     private Button autoRemoteButton;
     private EditText ipInput;
     private TextView logView;
+    private LinearLayout mainPanel;
+    private LinearLayout settingsPanel;
+    private final java.util.List<Button> presetButtons = new java.util.ArrayList<>();
     private ScrollView logScroll;
 
     @Override
@@ -93,18 +100,55 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         ScrollView page = new ScrollView(this);
-        page.setBackgroundColor(BG);
+        GradientDrawable pageBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.rgb(13, 22, 36), BG, Color.rgb(8, 18, 16)});
+        page.setBackground(pageBg);
         page.setFillViewport(true);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(28), dp(20), dp(28));
+        root.setPadding(dp(20), dp(30), dp(20), dp(30));
         page.addView(root, matchWrap());
 
-        TextView title = text("连接电脑", 30, TEXT, true);
-        root.addView(title);
-        TextView sub = text("手机和电脑连同一个 WiFi，电脑上开奇迹串流主机程序或星核都行", 14, SUB, false);
-        sub.setPadding(0, dp(6), 0, dp(22));
-        root.addView(sub);
+        // 主页极简：标题 + 状态 + 电脑大卡片 + 重新扫描/设置，其余全收二级页
+        mainPanel = new LinearLayout(this);
+        mainPanel.setOrientation(LinearLayout.VERTICAL);
+        root.addView(mainPanel, matchWrap());
+        settingsPanel = new LinearLayout(this);
+        settingsPanel.setOrientation(LinearLayout.VERTICAL);
+        settingsPanel.setVisibility(View.GONE);
+        root.addView(settingsPanel, matchWrap());
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView logo = text("▶", 24, Color.WHITE, true);
+        logo.setGravity(Gravity.CENTER);
+        GradientDrawable logoBg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{Color.rgb(45, 212, 191), ACCENT_DARK});
+        logoBg.setCornerRadius(dp(18));
+        logo.setBackground(logoBg);
+        header.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        LinearLayout headerTexts = new LinearLayout(this);
+        headerTexts.setOrientation(LinearLayout.VERTICAL);
+        headerTexts.setPadding(dp(14), 0, 0, 0);
+        headerTexts.addView(text("奇迹串流", 28, TEXT, true));
+        headerTexts.addView(text("点一下电脑，就能用手机看和操作它", 14, SUB, false));
+        header.addView(headerTexts);
+        mainPanel.addView(header, withBottom(matchWrap(), 22));
+
+        // 设置二级页页头
+        LinearLayout setHeader = new LinearLayout(this);
+        setHeader.setOrientation(LinearLayout.HORIZONTAL);
+        setHeader.setGravity(Gravity.CENTER_VERTICAL);
+        Button backButton = smallButton("‹ 返回", v -> showSettings(false));
+        backButton.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        setHeader.addView(backButton);
+        TextView setTitle = text("  设置", 24, TEXT, true);
+        setHeader.addView(setTitle);
+        settingsPanel.addView(setHeader, withBottom(matchWrap(), 18));
 
         LinearLayout statusCard = card();
         LinearLayout statusRow = new LinearLayout(this);
@@ -116,7 +160,7 @@ public class MainActivity extends Activity {
         statusView.setPadding(dp(12), 0, 0, 0);
         statusRow.addView(statusView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         statusCard.addView(statusRow);
-        root.addView(statusCard, withBottom(matchWrap(), 16));
+        mainPanel.addView(statusCard, withBottom(matchWrap(), 16));
 
         // 星核配对 PIN 面板：未配对连星核时大字显示，电脑端输入后自动继续
         pinPanel = card();
@@ -131,44 +175,45 @@ public class MainActivity extends Activity {
         TextView pinHint = text("输完点电脑上的确认，手机这边会自动继续连接", 13, SUB, false);
         pinHint.setGravity(Gravity.CENTER);
         pinPanel.addView(pinHint);
-        root.addView(pinPanel, withBottom(matchWrap(), 16));
+        mainPanel.addView(pinPanel, withBottom(matchWrap(), 16));
 
         hostList = new LinearLayout(this);
         hostList.setOrientation(LinearLayout.VERTICAL);
-        root.addView(hostList);
+        mainPanel.addView(hostList);
 
-        emptyView = text("还没发现电脑，确认奇迹串流主机程序或星核开着、连的是同一个 WiFi", 15, SUB, false);
+        emptyView = text("还没找到电脑\n确认电脑开着、串流程序开着，手机和电脑连同一个 WiFi", 15, SUB, false);
         emptyView.setGravity(Gravity.CENTER);
         emptyView.setPadding(dp(8), dp(18), dp(8), dp(18));
         emptyView.setVisibility(View.GONE);
-        root.addView(emptyView);
+        mainPanel.addView(emptyView);
 
         // 5G/外网直连卡：域名或公网 IP + 配对码，记住；局域网扫不到自动切这里
         LinearLayout remoteCard = card();
-        remoteCard.addView(text("5G / 外网直连", 18, TEXT, true));
-        TextView remoteHint = text("在外面用 5G 连家里电脑：填 DDNS 域名或公网 IP，"
-                + "配对码和电脑主机程序上显示的一致", 13, SUB, false);
+        remoteCard.addView(text("🌐 5G / 在外面连接", 18, TEXT, true));
+        TextView remoteHint = text("不在家时用手机流量连家里电脑，填家里电脑的地址和配对码", 13, SUB, false);
         remoteHint.setPadding(0, dp(4), 0, dp(8));
         remoteCard.addView(remoteHint);
         remoteHostInput = new EditText(this);
-        remoteHostInput.setHint("域名或公网 IP，如 home.example.com");
+        remoteHostInput.setHint("家里电脑的地址（域名或公网 IP）");
         remoteHostInput.setHintTextColor(SUB);
         remoteHostInput.setTextColor(TEXT);
         remoteHostInput.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_URI);
         remoteHostInput.setText(getSharedPreferences("remote", MODE_PRIVATE)
                 .getString("host", ""));
-        remoteCard.addView(remoteHostInput, matchWrap());
+        styleInput(remoteHostInput);
+        remoteCard.addView(remoteHostInput, withBottom(matchWrap(), 10));
         remoteCodeInput = new EditText(this);
-        remoteCodeInput.setHint("配对码/口令（电脑主机程序上显示）");
+        remoteCodeInput.setHint("配对码（电脑上显示的那串）");
         remoteCodeInput.setHintTextColor(SUB);
         remoteCodeInput.setTextColor(TEXT);
         remoteCodeInput.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         remoteCodeInput.setText(getSharedPreferences("helper", MODE_PRIVATE)
                 .getString("token", ""));
-        remoteCard.addView(remoteCodeInput, matchWrap());
-        remoteCard.addView(bigButton("连接远程电脑", true, v -> {
+        styleInput(remoteCodeInput);
+        remoteCard.addView(remoteCodeInput, withBottom(matchWrap(), 12));
+        remoteCard.addView(bigButton("连接家里电脑", true, v -> {
             String host = remoteHostInput.getText().toString().trim();
             String code = remoteCodeInput.getText().toString().trim();
             if (host.isEmpty()) {
@@ -188,7 +233,7 @@ public class MainActivity extends Activity {
             autoRemoteButton.setText(autoRemoteLabel());
         });
         remoteRow.addView(autoRemoteButton);
-        remoteRow.addView(smallButton("路由器端口说明", v -> showPortDialog()));
+        remoteRow.addView(smallButton("需要先设置路由器，点这里看", v -> showPortDialog()));
         // 边填边记：没点连接、切出去回来也不丢；扫不到自动连远程也用这份
         TextWatcher saveWatcher = new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
@@ -201,45 +246,46 @@ public class MainActivity extends Activity {
         remoteHostInput.addTextChangedListener(saveWatcher);
         remoteCodeInput.addTextChangedListener(saveWatcher);
         remoteCard.addView(remoteRow);
-        root.addView(remoteCard, withBottom(matchWrap(), 16));
+        settingsPanel.addView(sectionLabel("在外面连家里电脑"), withBottom(matchWrap(), 8));
+        settingsPanel.addView(remoteCard, withBottom(matchWrap(), 16));
 
+        settingsPanel.addView(sectionLabel("画面效果（选一个就行）"), withBottom(matchWrap(), 8));
         LinearLayout setRow = new LinearLayout(this);
         setRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button fpsBtn = bigButton(fpsLabel(), false, v -> {
-            int[] opts = {30, 60, 90, 120, 144};
-            int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
-            int next = opts[0];
-            for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
-            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("fps", next).apply();
-            ((Button) v).setText(fpsLabel());
-        });
-        Button brBtn = bigButton(bitrateLabel(), false, v -> {
-            int[] opts = {0, 8000, 14000, 30000};
-            int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
-            int next = opts[0];
-            for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
-            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("bitrate", next).apply();
-            ((Button) v).setText(bitrateLabel());
-        });
-        setRow.addView(fpsBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        brLp.leftMargin = dp(10);
-        setRow.addView(brBtn, brLp);
-        root.addView(setRow, withBottom(matchWrap(), 10));
+        String[] presetDesc = {"省流量 · 不卡", "推荐 · 清楚流畅", "最清楚 · 费流量"};
+        for (int i = 0; i < PRESET_NAMES.length; i++) {
+            final int idx = i;
+            Button pb = bigButton(PRESET_NAMES[i] + "\n" + presetDesc[i], false, v -> {
+                getSharedPreferences("stream", MODE_PRIVATE).edit()
+                        .putInt("fps", PRESET_FPS[idx])
+                        .putInt("bitrate", PRESET_BR[idx]).apply();
+                refreshPresetButtons();
+                Toast.makeText(this, "已选「" + PRESET_NAMES[idx] + "」", Toast.LENGTH_SHORT).show();
+            });
+            pb.setTextSize(16);
+            presetButtons.add(pb);
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) plp.leftMargin = dp(10);
+            setRow.addView(pb, plp);
+        }
+        refreshPresetButtons();
+        settingsPanel.addView(setRow, withBottom(matchWrap(), 16));
+        rescanButton = bigButton("🔍 重新找电脑", true, v -> { suppressAutoRemoteOnce = false; startScan(); });
+        mainPanel.addView(rescanButton, withBottom(matchWrap(), 10));
+        mainPanel.addView(bigButton("⚙ 设置", false, v -> showSettings(true)),
+                withBottom(matchWrap(), 10));
 
-        rescanButton = bigButton("重新扫描", false, v -> { suppressAutoRemoteOnce = false; startScan(); });
-        root.addView(rescanButton, withBottom(matchWrap(), 10));
-
-        Button advancedToggle = bigButton("高级 ▾", false, v -> {
+        Button advancedToggle = bigButton("手动连接 / 问题日志 ▾", false, v -> {
             boolean show = advancedPanel.getVisibility() != View.VISIBLE;
             advancedPanel.setVisibility(show ? View.VISIBLE : View.GONE);
-            ((Button) v).setText(show ? "高级 ▴" : "高级 ▾");
+            ((Button) v).setText(show ? "手动连接 / 问题日志 ▴" : "手动连接 / 问题日志 ▾");
         });
-        root.addView(advancedToggle, withBottom(matchWrap(), 10));
+        settingsPanel.addView(advancedToggle, withBottom(matchWrap(), 10));
 
         advancedPanel = card();
         advancedPanel.setVisibility(View.GONE);
-        TextView manualHint = text("手动输入电脑 IP / 域名", 14, SUB, false);
+        TextView manualHint = text("扫不到时，手动填电脑地址", 14, SUB, false);
         advancedPanel.addView(manualHint);
         ipInput = new EditText(this);
         ipInput.setHint("如 192.168.1.31");
@@ -247,8 +293,9 @@ public class MainActivity extends Activity {
         ipInput.setTextColor(TEXT);
         ipInput.setInputType(InputType.TYPE_CLASS_TEXT);
         ipInput.setText(getSharedPreferences("probe", MODE_PRIVATE).getString("ip", ""));
-        advancedPanel.addView(ipInput, matchWrap());
-        advancedPanel.addView(bigButton("连接这台电脑", true, v -> {
+        styleInput(ipInput);
+        advancedPanel.addView(ipInput, withBottom(matchWrap(), 10));
+        advancedPanel.addView(bigButton("连接这台电脑（自研主机）", true, v -> {
             String ip = ipInput.getText().toString().trim();
             if (ip.isEmpty()) {
                 Toast.makeText(this, "先填电脑 IP", Toast.LENGTH_SHORT).show();
@@ -272,7 +319,7 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show();
         }));
         logRow.addView(smallButton("清空日志", v -> logView.setText("")));
-        logRow.addView(smallButton("断开会话", v -> cancelSession()));
+        logRow.addView(smallButton("断开连接", v -> cancelSession()));
         advancedPanel.addView(logRow);
         logView = text("", 11, SUB, false);
         logView.setTextIsSelectable(true);
@@ -280,7 +327,7 @@ public class MainActivity extends Activity {
         logScroll.addView(logView);
         advancedPanel.addView(logScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(220)));
-        root.addView(advancedPanel);
+        settingsPanel.addView(advancedPanel);
 
         setContentView(page);
 
@@ -290,7 +337,7 @@ public class MainActivity extends Activity {
                 appendLog("探针就绪");
             } catch (Exception e) {
                 appendLog("初始化失败: " + e);
-                setStatus("初始化失败，展开高级看日志", false);
+                setStatus("初始化失败，去设置里看问题日志", false);
             }
         });
         startScan();
@@ -314,6 +361,15 @@ public class MainActivity extends Activity {
             setStatus("已断开串流，重新扫描电脑…", true);
             startScan();
         }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (settingsPanel != null && settingsPanel.getVisibility() == View.VISIBLE) {
+            showSettings(false);
+            return;
+        }
+        super.onBackPressed();
     }
 
     // ---------- 扫描 ----------
@@ -421,16 +477,27 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView icon = text("🖥", 30, TEXT, false);
-        row.addView(icon);
+        TextView icon = text("🖥", 28, TEXT, false);
+        icon.setGravity(Gravity.CENTER);
+        GradientDrawable iconBg = new GradientDrawable();
+        iconBg.setColor(gs ? Color.rgb(43, 52, 84) : Color.rgb(18, 64, 54));
+        iconBg.setCornerRadius(dp(16));
+        icon.setBackground(iconBg);
+        row.addView(icon, new LinearLayout.LayoutParams(dp(60), dp(60)));
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setPadding(dp(14), 0, dp(10), 0);
-        texts.addView(text(name, 19, TEXT, true));
-        texts.addView(text(ip + " · " + (gs ? "星核" : "自研主机") + " · 在线"
-                + (gs ? "" : "（长按改配对码）"), 14, ACCENT, false));
+        texts.addView(text(name, 20, TEXT, true));
+        texts.addView(text("● 在线 · " + (gs ? "星核" : "奇迹串流") + " · " + ip, 14, ACCENT, false));
         row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView go = text("连接 ›", 17, ACCENT, true);
+        TextView go = text("连接", 16, Color.WHITE, true);
+        go.setGravity(Gravity.CENTER);
+        GradientDrawable goBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{Color.rgb(45, 212, 191), ACCENT_DARK});
+        goBg.setCornerRadius(dp(999));
+        go.setBackground(goBg);
+        go.setPadding(dp(18), dp(10), dp(18), dp(10));
         row.addView(go);
         card.addView(row);
         hostList.addView(card, withBottom(matchWrap(), 12));
@@ -455,7 +522,7 @@ public class MainActivity extends Activity {
 
     private String autoRemoteLabel() {
         boolean on = getSharedPreferences("remote", MODE_PRIVATE).getBoolean("auto", true);
-        return "扫不到自动连远程：" + (on ? "开" : "关");
+        return "家里没扫到时自动连：" + (on ? "开" : "关");
     }
 
     /** 首次连接/长按卡片：输入电脑主机程序上显示的配对码。 */
@@ -759,13 +826,52 @@ public class MainActivity extends Activity {
     private LinearLayout card() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(18), dp(16), dp(18), dp(16));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(CARD);
-        bg.setCornerRadius(dp(20));
+        card.setPadding(dp(20), dp(18), dp(20), dp(18));
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.rgb(30, 39, 54), CARD});
+        bg.setCornerRadius(dp(24));
         bg.setStroke(dp(1), CARD_LINE);
         card.setBackground(bg);
+        card.setElevation(dp(4));
         return card;
+    }
+
+    private TextView sectionLabel(String s) {
+        TextView t = text(s, 15, SUB, true);
+        t.setPadding(dp(4), dp(6), 0, 0);
+        return t;
+    }
+
+    private void styleInput(EditText input) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.rgb(16, 22, 32));
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), CARD_LINE);
+        input.setBackground(bg);
+        input.setPadding(dp(16), dp(14), dp(16), dp(14));
+        input.setTextSize(16);
+    }
+
+    private void showSettings(boolean show) {
+        mainPanel.setVisibility(show ? View.GONE : View.VISIBLE);
+        settingsPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    private void refreshPresetButtons() {
+        int fps = getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
+        int br = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
+        for (int i = 0; i < presetButtons.size(); i++) {
+            boolean sel = PRESET_FPS[i] == fps && PRESET_BR[i] == br;
+            GradientDrawable bg = new GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    sel ? new int[]{Color.rgb(45, 212, 191), ACCENT_DARK}
+                            : new int[]{CARD, CARD});
+            bg.setCornerRadius(dp(18));
+            if (!sel) bg.setStroke(dp(1), CARD_LINE);
+            presetButtons.get(i).setBackground(bg);
+            presetButtons.get(i).setTextColor(sel ? Color.WHITE : TEXT);
+        }
     }
 
     private TextView text(String s, int sp, int color, boolean bold) {
@@ -783,12 +889,16 @@ public class MainActivity extends Activity {
         b.setTextSize(17);
         b.setTextColor(primary ? Color.WHITE : TEXT);
         b.setAllCaps(false);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(primary ? ACCENT_DARK : CARD);
-        bg.setCornerRadius(dp(16));
+        GradientDrawable bg = primary
+                ? new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                        new int[]{Color.rgb(45, 212, 191), ACCENT_DARK})
+                : new GradientDrawable();
+        if (!primary) bg.setColor(CARD);
+        bg.setCornerRadius(dp(18));
         if (!primary) bg.setStroke(dp(1), CARD_LINE);
         b.setBackground(bg);
-        b.setPadding(dp(16), dp(14), dp(16), dp(14));
+        b.setElevation(dp(2));
+        b.setPadding(dp(16), dp(15), dp(16), dp(15));
         b.setOnClickListener(listener);
         return b;
     }
