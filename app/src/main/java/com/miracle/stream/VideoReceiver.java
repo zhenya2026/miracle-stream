@@ -6,7 +6,6 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -14,23 +13,12 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 视频 UDP 接收 + 组帧（阶段1）。
- * 依据社区公开协议笔记附录 C/D 纯 Java 实现，不含 Moonlight/阿西西代码。
+ * 自研协议 UDP 视频接收 + 分片组帧。包格式见 {@link Protocol}（24 字节小端包头）。
  *
- * 先周期发 ping（16 字节 ASCII 载荷 + BE32 序号，500ms）让主机知道客户端端点；
- * 同一 socket 收 RTP 包：12 字节 RTP 头 + 4 字节扩展 + 16 字节 NV 头 + 负载。
- * NV 头小端：streamPacketIndex u32 / frameIndex u32 / flags u8（SOF=4 EOF=2 PIC=1，
- * 按 FEC block 计）/ extraFlags / multiFecFlags / multiFecBlocks（bits5:4 当前块，
- * bits7:6 末块）/ fecInfo u32（bits21:12 shard 索引，bits11:4 fec%，bits31:22
- * data shard 数）。
- *
- * 组帧：按 frameIndex + block 收集 data shard（索引 &lt; dataShards 为 data，其余为
- * parity，本批丢弃不做 FEC 解码），全部 block 的 data 齐了才拼帧；首包剥 8 字节
- * 帧头（首字节 0x01）；AnnexB 原样上交解码器。丢包/不完整帧丢弃计数并通知上层
- * 请求 IDR。
- *
- * 视频加密开启时包前有 32 字节头 [IV12][frameNumber LE32][tag16]，AES-GCM
- * key=rikey 解密整个 RTP 包。
+ * 流程：绑本地端口收包 → 协商拿到 session_id 后周期发 ping 包，电脑把视频回送到
+ * ping 源地址。组帧：按 frame_id 收集 frag_index 分片，齐了拼成一整帧 AnnexB
+ * 上交解码器；不完整帧（丢片）超时/被更新帧超越时丢弃计数并通知上层请求 IDR。
+ * 不做 FEC：局域网丢包靠 IDR 恢复，简单可靠。
  */
 final class VideoReceiver {
     interface Callback {
@@ -40,20 +28,18 @@ final class VideoReceiver {
         void onLoss();
     }
 
-    private static final int CLIENT_PORT = 50002;
     private static final int MAX_PACKET = 2048;
+    private static final int MAX_FRAGS = 512;
 
     private final String host;
-    private final int port;
-    private final byte[] pingPayload;
-    private final byte[] riKey;
-    private final boolean videoEncrypted;
+    private final int serverPort;
     private final Probe.Logger logger;
     private final Callback callback;
 
     private DatagramSocket socket;
     private volatile boolean running;
     private volatile boolean pinging;
+    private volatile int sessionId;
     private Thread recvThread;
     private Thread pingThread;
 
@@ -62,15 +48,12 @@ final class VideoReceiver {
     volatile long bytesIn;
     volatile long framesComplete;
     volatile long framesDropped;
-    volatile long parityPackets;
-    volatile long decryptErrors;
     volatile long lastFrameAtMs;
 
     private long lastDeliveredFrame = -1;
-    private long highestFrameSeen = -1;
+    private boolean haveDelivered;
     private long lastDropLogMs;
     private long lastBadPacketLogMs;
-    // 每秒统计日志的增量基线
     private long lastStatsMs;
     private long statsPackets;
     private long statsFrames;
@@ -78,51 +61,31 @@ final class VideoReceiver {
     private long statsBytes;
     private boolean firstPacketLogged;
 
-    private static final class Block {
-        int dataShards = -1;
-        byte[][] shards;
-        int received;
-    }
-
     private static final class FrameAsm {
-        final long frameIndex;
+        final long frameId;
         final long firstSeenMs = System.currentTimeMillis();
-        final Map<Integer, Block> blocks = new HashMap<>();
-        int lastBlock = -1;
+        final byte[][] frags;
+        int received;
+        boolean keyframe;
 
-        FrameAsm(long frameIndex) {
-            this.frameIndex = frameIndex;
+        FrameAsm(long frameId, int fragCount) {
+            this.frameId = frameId;
+            this.frags = new byte[fragCount][];
         }
     }
 
     private final Map<Long, FrameAsm> pending = new HashMap<>();
 
-    VideoReceiver(String host, int port, String pingPayload, byte[] riKey,
-                  boolean videoEncrypted, Probe.Logger logger, Callback callback) {
+    VideoReceiver(String host, int serverPort, Probe.Logger logger, Callback callback) {
         this.host = host;
-        this.port = port;
-        this.pingPayload = normalizePingPayload(pingPayload, logger, "video");
-        this.riKey = riKey;
-        this.videoEncrypted = videoEncrypted;
+        this.serverPort = serverPort;
         this.logger = logger;
         this.callback = callback;
     }
 
-    static byte[] normalizePingPayload(String payload, Probe.Logger logger, String what) {
-        byte[] out = new byte[16];
-        java.util.Arrays.fill(out, (byte) '0');
-        if (payload == null || payload.isEmpty()) {
-            logger.log(what + " SETUP 无 X-SS-Ping-Payload，ping 载荷用全 '0'（主机可能不认）");
-            return out;
-        }
-        byte[] raw = payload.trim().getBytes(StandardCharsets.US_ASCII);
-        System.arraycopy(raw, 0, out, 0, Math.min(16, raw.length));
-        return out;
-    }
-
-    /** 绑 socket 并开始收包（PLAY 前调用，避免错过首帧）；ping 由 startPing 单独开。 */
+    /** 绑 socket 并开始收包（协商前调用，避免错过首帧）；ping 由 startPing 单独开。 */
     void start() throws Exception {
-        socket = bindClientSocket(CLIENT_PORT, logger, "video");
+        socket = bindClientSocket(Protocol.CLIENT_UDP_VIDEO_PORT, logger, "video");
         try {
             socket.setReceiveBufferSize(1 << 20);
         } catch (Exception ignored) {
@@ -134,10 +97,17 @@ final class VideoReceiver {
         recvThread.setDaemon(true);
         recvThread.start();
         logger.log("视频接收就绪 本地端口=" + socket.getLocalPort()
-                + " 主机=" + host + ":" + port + " 加密=" + videoEncrypted);
+                + " 电脑=" + host + ":" + serverPort);
     }
 
-    void startPing() {
+    int localPort() {
+        return socket != null ? socket.getLocalPort() : 0;
+    }
+
+    /** 协商完成、拿到 session_id 后调用：周期 ping 让电脑知道回送地址。 */
+    void startPing(int sessionId) {
+        this.sessionId = sessionId;
+        if (pinging) return;
         pinging = true;
         pingThread = new Thread(this::pingLoop, "video-ping");
         pingThread.setDaemon(true);
@@ -165,20 +135,20 @@ final class VideoReceiver {
         }
     }
 
-    // ---------- ping ----------
-
     private void pingLoop() {
-        long seq = 1;
-        byte[] buf = new byte[20];
-        System.arraycopy(pingPayload, 0, buf, 0, 16);
         try {
             InetAddress addr = InetAddress.getByName(host);
+            long lastFailLogMs = 0;
             while (running && pinging) {
-                Crypto.putBe32(buf, 16, seq++);
+                byte[] ping = Protocol.udpPing(true, sessionId);
                 try {
-                    socket.send(new DatagramPacket(buf, buf.length, addr, port));
+                    socket.send(new DatagramPacket(ping, ping.length, addr, serverPort));
                 } catch (Exception e) {
-                    if (running) logger.log("video ping 发送失败: " + e);
+                    long now = System.currentTimeMillis();
+                    if (running && now - lastFailLogMs >= 10000) {
+                        lastFailLogMs = now;
+                        logger.log("video ping 发送失败: " + e);
+                    }
                 }
                 Thread.sleep(500);
             }
@@ -188,8 +158,6 @@ final class VideoReceiver {
             if (running) logger.log("video ping 线程异常: " + e);
         }
     }
-
-    // ---------- 收包组帧 ----------
 
     private void recvLoop() {
         byte[] buf = new byte[MAX_PACKET];
@@ -206,12 +174,6 @@ final class VideoReceiver {
                 if (running) logger.log("video 收包异常: " + e);
                 break;
             }
-            packets++;
-            bytesIn += packet.getLength();
-            if (!firstPacketLogged) {
-                firstPacketLogged = true;
-                logger.log("video 收到第一个视频包 " + packet.getLength() + " 字节");
-            }
             try {
                 onPacket(packet.getData(), packet.getOffset(), packet.getLength());
             } catch (Exception e) {
@@ -221,7 +183,7 @@ final class VideoReceiver {
         }
     }
 
-    /** 每秒一行统计：定位黑屏卡在哪层（包=0 主机没推/端口不对，包涨帧=0 组帧问题）。 */
+    /** 每秒一行统计：定位黑屏卡在哪层（包=0 电脑没推/ping 没通，包涨帧=0 组帧问题）。 */
     private void logStatsIfDue() {
         long now = System.currentTimeMillis();
         long elapsed = now - lastStatsMs;
@@ -237,179 +199,124 @@ final class VideoReceiver {
         statsBytes = bytesIn;
         double secs = elapsed / 1000.0;
         logger.log(String.format(java.util.Locale.US,
-                "video 统计 包=%d(+%.0f/s) 帧=%d fps=%.0f 丢帧=%d(+%d) parity=%d 码率=%.1fMbps 待组帧=%d",
+                "video 统计 包=%d(+%.0f/s) 帧=%d fps=%.0f 丢帧=%d(+%d) 码率=%.1fMbps 待组帧=%d",
                 packets, dPackets / secs, framesComplete, dFrames / secs,
-                framesDropped, dDropped, parityPackets,
+                framesDropped, dDropped,
                 dBytes * 8.0 / secs / 1_000_000.0, pending.size()));
     }
 
-    private void onPacket(byte[] data, int off, int len) throws Exception {
-        byte[] packet = data;
-        int packetOff = off;
-        int packetLen = len;
-
-        if (videoEncrypted) {
-            if (len <= 32) {
-                decryptErrors++;
-                logBadPacket("加密视频包太短 len=" + len);
-                return;
-            }
-            byte[] iv = java.util.Arrays.copyOfRange(data, off, off + 12);
-            // off+12 处 4 字节 frameNumber 仅作参考，解密用包内 IV
-            packet = Crypto.gcmDecrypt(riKey, iv, data, off + 32, len - 32, data, off + 16);
-            packetOff = 0;
-            packetLen = packet.length;
-        }
-
-        // RTP 头：12 字节 + CSRC + 可选扩展（规格为固定 4 字节扩展，这里按标准解析）
-        if (packetLen < 12 + 16) {
-            logBadPacket("视频包太短 len=" + packetLen);
+    private void onPacket(byte[] data, int off, int len) {
+        if (len < Protocol.VIDEO_HEADER_LEN
+                || data[off] != 'M' || data[off + 1] != 'V'
+                || data[off + 2] != Protocol.VERSION) {
+            logBadPacket("非自研视频包 len=" + len);
             return;
         }
-        int b0 = packet[packetOff] & 0xFF;
-        boolean hasExtension = (b0 & 0x10) != 0;
-        int cc = b0 & 0x0F;
-        int headerLen = 12 + cc * 4;
-        if (hasExtension) {
-            if (packetLen < headerLen + 4) {
-                logBadPacket("RTP 扩展头截断");
-                return;
-            }
-            int extWords = Crypto.be16(packet, packetOff + headerLen + 2);
-            headerLen += 4 + extWords * 4;
+        int flags = data[off + 3] & 0xFF;
+        if ((flags & Protocol.FLAG_PING) != 0) return; // 电脑回的 ping 确认（如有）
+        int pktSession = (int) Protocol.le32(data, off + 4);
+        if (sessionId != 0 && pktSession != sessionId) {
+            logBadPacket("session_id 不符 " + pktSession + " 期望 " + sessionId);
+            return;
         }
-        int nvOff = packetOff + headerLen;
-        int payloadOff = nvOff + 16;
-        if (payloadOff > packetOff + packetLen) {
-            logBadPacket("NV 头截断 headerLen=" + headerLen + " len=" + packetLen);
+        long frameId = Protocol.le32(data, off + 8);
+        int fragIndex = Protocol.le16(data, off + 12);
+        int fragCount = Protocol.le16(data, off + 14);
+        int payloadLen = Protocol.le16(data, off + 20);
+        if (fragCount < 1 || fragCount > MAX_FRAGS || fragIndex >= fragCount
+                || payloadLen < 0 || Protocol.VIDEO_HEADER_LEN + payloadLen > len) {
+            logBadPacket("分片头异常 frame=" + frameId + " frag=" + fragIndex
+                    + "/" + fragCount + " payload=" + payloadLen + " len=" + len);
             return;
         }
 
-        long frameIndex = Crypto.le32(packet, nvOff + 4);
-        int flags = packet[nvOff + 8] & 0xFF;
-        int multiFecBlocks = packet[nvOff + 11] & 0xFF;
-        long fecInfo = Crypto.le32(packet, nvOff + 12);
-        int shardIndex = (int) ((fecInfo >>> 12) & 0x3FF);
-        int dataShards = (int) ((fecInfo >>> 22) & 0x3FF);
-        int currentBlock = (multiFecBlocks >>> 4) & 0x3;
-        int lastBlock = (multiFecBlocks >>> 6) & 0x3;
-
-        if (dataShards == 0) { // 无 FEC 信息时按单 shard 处理
-            dataShards = 1;
-            shardIndex = 0;
-            currentBlock = 0;
-            lastBlock = 0;
+        packets++;
+        bytesIn += len;
+        if (!firstPacketLogged) {
+            firstPacketLogged = true;
+            logger.log("video 收到第一个视频包 " + len + " 字节 frame=" + frameId
+                    + " frag=" + fragIndex + "/" + fragCount
+                    + " 关键帧=" + ((flags & Protocol.FLAG_KEYFRAME) != 0));
+        }
+        if (haveDelivered && frameDiff(frameId, lastDeliveredFrame) <= 0) {
+            return; // 迟到分片（该帧已交付或更旧）
         }
 
-        if (frameIndex > highestFrameSeen) highestFrameSeen = frameIndex;
-        if (frameIndex <= lastDeliveredFrame) return; // 迟到包
-
-        FrameAsm frame = pending.get(frameIndex);
+        FrameAsm frame = pending.get(frameId);
         if (frame == null) {
-            frame = new FrameAsm(frameIndex);
-            pending.put(frameIndex, frame);
-        }
-        if (lastBlock > frame.lastBlock) frame.lastBlock = lastBlock;
-
-        if (shardIndex >= dataShards) {
-            parityPackets++; // parity 本批丢弃（不做 FEC 解码）
+            frame = new FrameAsm(frameId, fragCount);
+            pending.put(frameId, frame);
+        } else if (frame.frags.length != fragCount) {
+            logBadPacket("frame=" + frameId + " fragCount 前后不一致 "
+                    + frame.frags.length + "/" + fragCount);
             return;
         }
+        if ((flags & Protocol.FLAG_KEYFRAME) != 0) frame.keyframe = true;
+        if (frame.frags[fragIndex] != null) return; // 重复分片
+        byte[] frag = new byte[payloadLen];
+        System.arraycopy(data, off + Protocol.VIDEO_HEADER_LEN, frag, 0, payloadLen);
+        frame.frags[fragIndex] = frag;
+        frame.received++;
 
-        Block block = frame.blocks.get(currentBlock);
-        if (block == null) {
-            block = new Block();
-            frame.blocks.put(currentBlock, block);
-        }
-        if (block.dataShards < 0) {
-            block.dataShards = dataShards;
-            block.shards = new byte[dataShards][];
-        } else if (block.dataShards != dataShards) {
-            logBadPacket("frame=" + frameIndex + " block=" + currentBlock
-                    + " dataShards 前后不一致 " + block.dataShards + "/" + dataShards);
-            return;
-        }
-        if (block.shards[shardIndex] != null) return; // 重复 shard
-
-        int payloadLen = packetOff + packetLen - payloadOff;
-        int copyFrom = payloadOff;
-        if (currentBlock == 0 && shardIndex == 0 && payloadLen > 8
-                && packet[payloadOff] == 0x01) {
-            copyFrom += 8; // 剥 8 字节帧头
-            payloadLen -= 8;
-        } else if (currentBlock == 0 && shardIndex == 0 && (flags & 0x4) != 0
-                && payloadLen > 0 && packet[payloadOff] != 0x01) {
-            logBadPacket("首包首字节不是 0x01: " + (packet[payloadOff] & 0xFF)
-                    + " frame=" + frameIndex);
-        }
-        byte[] shard = new byte[payloadLen];
-        System.arraycopy(packet, copyFrom, shard, 0, payloadLen);
-        block.shards[shardIndex] = shard;
-        block.received++;
-
-        if (isComplete(frame)) {
-            pending.remove(frameIndex);
+        if (frame.received == frame.frags.length) {
+            pending.remove(frameId);
             deliver(frame);
         }
     }
 
-    private boolean isComplete(FrameAsm frame) {
-        if (frame.lastBlock < 0) return false;
-        if (frame.blocks.size() != frame.lastBlock + 1) return false;
-        for (int i = 0; i <= frame.lastBlock; i++) {
-            Block b = frame.blocks.get(i);
-            if (b == null || b.received != b.dataShards) return false;
-        }
-        return true;
+    /** uint32 帧号差（处理回绕）：正数表示 a 比 b 新。 */
+    private static long frameDiff(long a, long b) {
+        long d = (a - b) & 0xFFFFFFFFL;
+        return d >= 0x80000000L ? d - 0x100000000L : d;
     }
 
     private void deliver(FrameAsm frame) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        for (int i = 0; i <= frame.lastBlock; i++) {
-            Block b = frame.blocks.get(i);
-            for (byte[] shard : b.shards) out.write(shard, 0, shard.length);
-        }
+        for (byte[] frag : frame.frags) out.write(frag, 0, frag.length);
         byte[] annexB = out.toByteArray();
 
-        if (lastDeliveredFrame >= 0 && frame.frameIndex > lastDeliveredFrame + 1) {
-            long lost = frame.frameIndex - lastDeliveredFrame - 1;
-            framesDropped += lost;
-            logDrop("帧号跳变 " + lastDeliveredFrame + " -> " + frame.frameIndex
-                    + " 丢 " + lost + " 帧，请求 IDR");
-            callback.onLoss();
+        if (haveDelivered) {
+            long gap = frameDiff(frame.frameId, lastDeliveredFrame) - 1;
+            if (gap > 0) {
+                framesDropped += gap;
+                logDrop("帧号跳变 " + lastDeliveredFrame + " -> " + frame.frameId
+                        + " 丢 " + gap + " 帧，请求 IDR");
+                callback.onLoss();
+            }
         }
-        // 比本帧旧的不完整帧一律弃掉
-        pruneOlderThan(frame.frameIndex);
-        lastDeliveredFrame = frame.frameIndex;
+        pruneOlderThan(frame.frameId);
+        lastDeliveredFrame = frame.frameId;
+        haveDelivered = true;
         framesComplete++;
         lastFrameAtMs = System.currentTimeMillis();
-        callback.onFrame(annexB, frame.frameIndex, containsIdr(annexB));
+        callback.onFrame(annexB, frame.frameId,
+                frame.keyframe || containsIdr(annexB));
     }
 
-    private void pruneOlderThan(long frameIndex) {
+    private void pruneOlderThan(long frameId) {
         Iterator<Map.Entry<Long, FrameAsm>> it = pending.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<Long, FrameAsm> e = it.next();
-            if (e.getKey() < frameIndex) {
+            if (frameDiff(e.getKey(), frameId) < 0) {
                 framesDropped++;
-                logDrop("弃不完整帧 frame=" + e.getKey() + " blocks=" + e.getValue().blocks.size()
-                        + "/" + (e.getValue().lastBlock + 1));
+                logDrop("弃不完整帧 frame=" + e.getKey() + " 分片 "
+                        + e.getValue().received + "/" + e.getValue().frags.length);
                 it.remove();
             }
         }
     }
 
-    /** 超时未齐的帧弃掉，避免 pending 无限涨（主机停推/大面积丢包时）。 */
+    /** 超时未齐的帧弃掉，避免 pending 无限涨（电脑停推/大面积丢包时）。 */
     private void pruneStaleFrames() {
         long now = System.currentTimeMillis();
         List<Long> stale = new ArrayList<>();
         for (FrameAsm f : pending.values()) {
-            if (now - f.firstSeenMs > 1000) stale.add(f.frameIndex);
+            if (now - f.firstSeenMs > 1000) stale.add(f.frameId);
         }
-        for (Long idx : stale) {
-            pending.remove(idx);
+        for (Long id : stale) {
+            pending.remove(id);
             framesDropped++;
-            logDrop("弃超时不完整帧 frame=" + idx);
+            logDrop("弃超时不完整帧 frame=" + id);
             callback.onLoss();
         }
     }

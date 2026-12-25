@@ -10,8 +10,8 @@ android {
         applicationId 'com.miracle.stream'
         minSdk 26
         targetSdk 34
-        versionCode 7
-        versionName '0.7-stage2'
+        versionCode 10
+        versionName '1.0-full'
     }
 
     signingConfigs {

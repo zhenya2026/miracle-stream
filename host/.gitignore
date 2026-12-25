@@ -1,0 +1,11 @@
+# 本机运行产物，勿提交：配置含口令、exe、ffmpeg、共享文件
+miracle-host.json
+miracle-host.exe
+miracle-host
+ffmpeg.exe
+ffmpeg
+ffplay.exe
+ViGEmClient.dll
+MiracleStreamFiles/
+*.pcm
+*.part

@@ -1,0 +1,242 @@
+//go:build windows
+
+package main
+
+// Windows 键鼠注入：user32 SendInput（syscall，无 cgo）。
+// ViGEm：动态加载 ViGEmClient.dll（用户装 ViGEmBus 驱动后把 DLL 放 exe 同目录）。
+
+import (
+	"fmt"
+	"path/filepath"
+	"syscall"
+	"unsafe"
+)
+
+var (
+	user32        = syscall.NewLazyDLL("user32.dll")
+	procSendInput = user32.NewProc("SendInput")
+)
+
+const (
+	inputMouse    = 0
+	inputKeyboard = 1
+
+	mouseMoveFlag     = 0x0001
+	mouseLeftDown     = 0x0002
+	mouseLeftUp       = 0x0004
+	mouseRightDown    = 0x0008
+	mouseRightUp      = 0x0010
+	mouseMiddleDown   = 0x0020
+	mouseMiddleUp     = 0x0040
+	mouseWheelFlag    = 0x0800
+	mouseXDown        = 0x0080
+	mouseXUp          = 0x0100
+	mouseAbsoluteFlag = 0x8000
+	mouseVirtualDesk  = 0x4000
+
+	keyUpFlag    = 0x0002
+	keyUnicodeFl = 0x0004
+)
+
+// INPUT 结构体：amd64 上 sizeof=40。union 用 32 字节填充，手动填字段。
+type winInput struct {
+	typ   uint32
+	_     uint32
+	union [32]byte
+}
+
+func sendInput(in *winInput) {
+	procSendInput.Call(1, uintptr(unsafe.Pointer(in)),
+		unsafe.Sizeof(*in))
+}
+
+func mouseInput(dx, dy int32, mouseData, flags uint32) {
+	var in winInput
+	in.typ = inputMouse
+	*(*int32)(unsafe.Pointer(&in.union[0])) = dx
+	*(*int32)(unsafe.Pointer(&in.union[4])) = dy
+	*(*uint32)(unsafe.Pointer(&in.union[8])) = mouseData
+	*(*uint32)(unsafe.Pointer(&in.union[12])) = flags
+	sendInput(&in)
+}
+
+func injectMouseMove(x01, y01 float64) {
+	mouseInput(int32(x01*65535), int32(y01*65535), 0,
+		mouseMoveFlag|mouseAbsoluteFlag|mouseVirtualDesk)
+}
+
+func injectMouseMoveRel(dx, dy int) {
+	mouseInput(int32(dx), int32(dy), 0, mouseMoveFlag)
+}
+
+func injectMouseButton(button string, down bool) {
+	if button == "x1" || button == "x2" {
+		data := uint32(1)
+		if button == "x2" {
+			data = 2
+		}
+		flag := uint32(mouseXUp)
+		if down {
+			flag = mouseXDown
+		}
+		mouseInput(0, 0, data, flag)
+		return
+	}
+	var flag uint32
+	switch button {
+	case "left":
+		flag = mouseLeftUp
+		if down {
+			flag = mouseLeftDown
+		}
+	case "right":
+		flag = mouseRightUp
+		if down {
+			flag = mouseRightDown
+		}
+	case "middle":
+		flag = mouseMiddleUp
+		if down {
+			flag = mouseMiddleDown
+		}
+	default:
+		return
+	}
+	mouseInput(0, 0, 0, flag)
+}
+
+func injectMouseWheel(delta int) {
+	mouseInput(0, 0, uint32(int32(delta)), mouseWheelFlag)
+}
+
+func keyInput(vk, scan uint16, flags uint32) {
+	var in winInput
+	in.typ = inputKeyboard
+	*(*uint16)(unsafe.Pointer(&in.union[0])) = vk
+	*(*uint16)(unsafe.Pointer(&in.union[2])) = scan
+	*(*uint32)(unsafe.Pointer(&in.union[4])) = flags
+	sendInput(&in)
+}
+
+func injectKey(vk int, down bool) {
+	var flags uint32
+	if !down {
+		flags = keyUpFlag
+	}
+	keyInput(uint16(vk), 0, flags)
+}
+
+func injectUnicode(r rune) {
+	// 超出 BMP 的字符按代理对发送
+	if r > 0xFFFF {
+		r -= 0x10000
+		hi := 0xD800 + (r >> 10)
+		lo := 0xDC00 + (r & 0x3FF)
+		keyInput(0, uint16(hi), keyUnicodeFl)
+		keyInput(0, uint16(hi), keyUnicodeFl|keyUpFlag)
+		keyInput(0, uint16(lo), keyUnicodeFl)
+		keyInput(0, uint16(lo), keyUnicodeFl|keyUpFlag)
+		return
+	}
+	keyInput(0, uint16(r), keyUnicodeFl)
+	keyInput(0, uint16(r), keyUnicodeFl|keyUpFlag)
+}
+
+// ---- ViGEm 可选虚拟手柄 ----
+
+type vigemPad struct {
+	dll        *syscall.LazyDLL
+	client     uintptr
+	target     uintptr
+	update     *syscall.LazyProc
+	remove     *syscall.LazyProc
+	free       *syscall.LazyProc
+	disconnect *syscall.LazyProc
+}
+
+type xusbReport struct {
+	buttons      uint16
+	leftTrigger  byte
+	rightTrigger byte
+	thumbLX      int16
+	thumbLY      int16
+	thumbRX      int16
+	thumbRY      int16
+}
+
+func openViGEm() (*vigemPad, error) {
+	dll := syscall.NewLazyDLL(filepath.Join(exeDir(), "ViGEmClient.dll"))
+	if err := dll.Load(); err != nil {
+		// 再试系统 PATH
+		dll = syscall.NewLazyDLL("ViGEmClient.dll")
+		if err := dll.Load(); err != nil {
+			return nil, fmt.Errorf("未找到 ViGEmClient.dll（装 ViGEmBus 驱动后把 DLL 放主机同目录）")
+		}
+	}
+	alloc := dll.NewProc("vigem_alloc")
+	connect := dll.NewProc("vigem_connect")
+	targetAlloc := dll.NewProc("vigem_target_x360_alloc")
+	targetAdd := dll.NewProc("vigem_target_add")
+	client, _, _ := alloc.Call()
+	if client == 0 {
+		return nil, fmt.Errorf("vigem_alloc 失败")
+	}
+	if ret, _, _ := connect.Call(client); ret != 0 {
+		dll.NewProc("vigem_free").Call(client)
+		return nil, fmt.Errorf("vigem_connect 失败（ViGEmBus 驱动未安装？）错误码 %d", ret)
+	}
+	target, _, _ := targetAlloc.Call()
+	if target == 0 {
+		return nil, fmt.Errorf("vigem_target_x360_alloc 失败")
+	}
+	if ret, _, _ := targetAdd.Call(client, target); ret != 0 {
+		return nil, fmt.Errorf("vigem_target_add 失败，错误码 %d", ret)
+	}
+	return &vigemPad{dll: dll, client: client, target: target,
+		update:     dll.NewProc("vigem_target_x360_update"),
+		remove:     dll.NewProc("vigem_target_remove"),
+		free:       dll.NewProc("vigem_target_free"),
+		disconnect: dll.NewProc("vigem_disconnect"),
+	}, nil
+}
+
+func (p *vigemPad) Update(buttons, lt, rt, lx, ly, rx, ry int) error {
+	report := xusbReport{
+		buttons:      uint16(buttons),
+		leftTrigger:  byte(clampInt(lt, 0, 255)),
+		rightTrigger: byte(clampInt(rt, 0, 255)),
+		thumbLX:      int16(clampInt(lx, -32768, 32767)),
+		thumbLY:      int16(clampInt(ly, -32768, 32767)),
+		thumbRX:      int16(clampInt(rx, -32768, 32767)),
+		thumbRY:      int16(clampInt(ry, -32768, 32767)),
+	}
+	// XUSB_REPORT 12 字节按值传递，x64 ABI 下等价于传指针
+	ret, _, _ := p.update.Call(p.client, p.target,
+		uintptr(unsafe.Pointer(&report)))
+	if ret != 0 {
+		return fmt.Errorf("vigem_target_x360_update 错误码 %d", ret)
+	}
+	return nil
+}
+
+func (p *vigemPad) Close() {
+	if p.remove != nil {
+		p.remove.Call(p.client, p.target)
+	}
+	if p.free != nil {
+		p.free.Call(p.target)
+	}
+	if p.disconnect != nil {
+		p.disconnect.Call(p.client)
+	}
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

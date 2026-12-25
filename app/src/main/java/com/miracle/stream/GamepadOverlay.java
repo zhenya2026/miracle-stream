@@ -1,0 +1,512 @@
+package com.miracle.stream;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Vibrator;
+import android.view.MotionEvent;
+import android.view.View;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 虚拟手柄覆盖层（全套按键 + 双摇杆）。
+ *
+ * 核心规则（用户痛点）：手柄模式开启后，本层铺满全屏并吞掉全部触摸——
+ * 点在按键外区域什么都不发生，绝不落到下层画面触发鼠标、绝不切键鼠模式。
+ * 呼出菜单靠悬浮 ☰ 按钮（z 序在本层之上），退出手柄模式只能走菜单。
+ *
+ * 按键位掩码与 Protocol.BTN_* 一致（XInput 标准位）：
+ *   十字上0x0001 下0x0002 左0x0004 右0x0008 Start0x0010 Select(Back)0x0020
+ *   L3 0x0040 R3 0x0080 LB 0x0100 RB 0x0200 A 0x1000 B 0x2000 X 0x4000 Y 0x8000
+ * 摇杆 lx/ly/rx/ry ∈ [-1,1]，右/上为正（XInput 约定，ly 向上推 = +1）；
+ * LT/RT 为模拟量 lt/rt ∈ [0,1]，手指在扳机键内越靠下按得越深。
+ *
+ * 编辑模式：拖任意键改位置，松手即存 SharedPreferences（相对坐标，换分辨率不丢）；
+ * 顶部「完成 / 恢复默认」在本层内绘制并处理点击。
+ */
+final class GamepadOverlay extends View {
+    interface Listener {
+        void onState(int buttons, float lx, float ly, float rx, float ry, float lt, float rt);
+        void onEditDone();
+    }
+
+    // XInput 位掩码
+    static final int BTN_DPAD_UP = 0x0001, BTN_DPAD_DOWN = 0x0002;
+    static final int BTN_DPAD_LEFT = 0x0004, BTN_DPAD_RIGHT = 0x0008;
+    static final int BTN_START = 0x0010, BTN_SELECT = 0x0020;
+    static final int BTN_L3 = 0x0040, BTN_R3 = 0x0080;
+    static final int BTN_LB = 0x0100, BTN_RB = 0x0200;
+    static final int BTN_HOME = 0x0400;
+    static final int BTN_A = 0x1000, BTN_B = 0x2000, BTN_X = 0x4000, BTN_Y = 0x8000;
+
+    private enum Kind { BUTTON, TRIGGER, STICK }
+
+    private static final class Control {
+        final String id;
+        final String label;
+        final Kind kind;
+        final int bit;          // BUTTON 用；TRIGGER/STICK 为 0
+        final boolean leftSide; // TRIGGER/STICK 区分左右
+        final float defX, defY; // 默认相对位置（占宽/高比例）
+        float x, y;             // 当前相对位置
+        boolean pressed;
+        float value;            // TRIGGER 模拟量
+        float knobX, knobY;     // STICK 摇杆偏移（-1..1，已含死区处理前原始值）
+
+        Control(String id, String label, Kind kind, int bit, boolean leftSide,
+                float defX, float defY) {
+            this.id = id;
+            this.label = label;
+            this.kind = kind;
+            this.bit = bit;
+            this.leftSide = leftSide;
+            this.defX = defX;
+            this.defY = defY;
+            this.x = defX;
+            this.y = defY;
+        }
+    }
+
+    private final List<Control> controls = new ArrayList<>();
+    private final Map<Integer, Control> pointerMap = new HashMap<>(); // pointerId -> 控件
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final SharedPreferences prefs;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private Listener listener;
+    private boolean editMode;
+    private Control editDrag;
+    private float editOffX, editOffY;
+
+    // 非中立状态周期重发，防丢包后主机端按键粘住（10Hz，量很小）
+    private final Runnable repeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isNeutral()) {
+                emit();
+                handler.postDelayed(this, 100);
+            }
+        }
+    };
+
+    GamepadOverlay(Context context) {
+        super(context);
+        prefs = context.getSharedPreferences("gamepad", Context.MODE_PRIVATE);
+        add("lt", "LT", Kind.TRIGGER, 0, true, 0.065f, 0.16f);
+        add("rt", "RT", Kind.TRIGGER, 0, false, 0.935f, 0.16f);
+        add("lb", "LB", Kind.BUTTON, BTN_LB, true, 0.065f, 0.34f);
+        add("rb", "RB", Kind.BUTTON, BTN_RB, false, 0.935f, 0.34f);
+        add("select", "Select", Kind.BUTTON, BTN_SELECT, true, 0.435f, 0.14f);
+        add("start", "Start", Kind.BUTTON, BTN_START, false, 0.565f, 0.14f);
+        add("home", "Home", Kind.BUTTON, BTN_HOME, false, 0.50f, 0.14f);
+        add("dpad_up", "↑", Kind.BUTTON, BTN_DPAD_UP, true, 0.13f, 0.40f);
+        add("dpad_down", "↓", Kind.BUTTON, BTN_DPAD_DOWN, true, 0.13f, 0.64f);
+        add("dpad_left", "←", Kind.BUTTON, BTN_DPAD_LEFT, true, 0.075f, 0.52f);
+        add("dpad_right", "→", Kind.BUTTON, BTN_DPAD_RIGHT, true, 0.185f, 0.52f);
+        add("y", "Y", Kind.BUTTON, BTN_Y, false, 0.88f, 0.42f);
+        add("a", "A", Kind.BUTTON, BTN_A, false, 0.88f, 0.68f);
+        add("x", "X", Kind.BUTTON, BTN_X, false, 0.825f, 0.55f);
+        add("b", "B", Kind.BUTTON, BTN_B, false, 0.935f, 0.55f);
+        add("lstick", "L", Kind.STICK, 0, true, 0.16f, 0.84f);
+        add("rstick", "R", Kind.STICK, 0, false, 0.70f, 0.84f);
+        add("l3", "L3", Kind.BUTTON, BTN_L3, true, 0.265f, 0.92f);
+        add("r3", "R3", Kind.BUTTON, BTN_R3, false, 0.805f, 0.92f);
+        loadLayout();
+        setVisibility(GONE);
+    }
+
+    private void add(String id, String label, Kind kind, int bit, boolean left,
+                     float x, float y) {
+        controls.add(new Control(id, label, kind, bit, left, x, y));
+    }
+
+    void setListener(Listener listener) {
+        this.listener = listener;
+    }
+
+    boolean isEditMode() {
+        return editMode;
+    }
+
+    void setEditMode(boolean edit) {
+        editMode = edit;
+        resetState();
+        invalidate();
+    }
+
+    /** 全部回中立并发一帧中立状态（切模式/退出/切后台时调，防主机端粘键）。 */
+    void resetState() {
+        pointerMap.clear();
+        editDrag = null;
+        for (Control c : controls) {
+            c.pressed = false;
+            c.value = 0f;
+            c.knobX = 0f;
+            c.knobY = 0f;
+        }
+        handler.removeCallbacks(repeatRunnable);
+        emit();
+        invalidate();
+    }
+
+    void restoreDefaultLayout() {
+        for (Control c : controls) {
+            c.x = c.defX;
+            c.y = c.defY;
+        }
+        saveLayout();
+        invalidate();
+    }
+
+    private void loadLayout() {
+        for (Control c : controls) {
+            c.x = prefs.getFloat("x_" + c.id, c.defX);
+            c.y = prefs.getFloat("y_" + c.id, c.defY);
+        }
+    }
+
+    private void saveLayout() {
+        SharedPreferences.Editor e = prefs.edit();
+        for (Control c : controls) {
+            e.putFloat("x_" + c.id, c.x);
+            e.putFloat("y_" + c.id, c.y);
+        }
+        e.apply();
+    }
+
+    // ---------- 几何 ----------
+
+    private float radiusOf(Control c) {
+        float base = Math.min(getWidth(), getHeight());
+        switch (c.kind) {
+            case STICK:
+                return base * 0.115f;
+            case TRIGGER:
+                return base * 0.062f;
+            default:
+                return (c.id.equals("start") || c.id.equals("select")
+                        || c.id.equals("l3") || c.id.equals("r3") || c.id.equals("home"))
+                        ? base * 0.045f : base * 0.058f;
+        }
+    }
+
+    private float cx(Control c) {
+        return c.x * getWidth();
+    }
+
+    private float cy(Control c) {
+        return c.y * getHeight();
+    }
+
+    private Control hit(float px, float py) {
+        Control best = null;
+        float bestDist = Float.MAX_VALUE;
+        for (Control c : controls) {
+            float dx = px - cx(c), dy = py - cy(c);
+            float dist = (float) Math.hypot(dx, dy);
+            if (dist <= radiusOf(c) * 1.3f && dist < bestDist) {
+                best = c;
+                bestDist = dist;
+            }
+        }
+        return best;
+    }
+
+    // ---------- 触摸：全吞，绝不下漏 ----------
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        int action = e.getActionMasked();
+        int idx = e.getActionIndex();
+        int pointerId = e.getPointerId(idx);
+        float px = e.getX(idx), py = e.getY(idx);
+
+        if (editMode) {
+            handleEditTouch(action, pointerId, px, py);
+            return true;
+        }
+
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                Control c = hit(px, py);
+                if (c != null && !pointerMap.containsValue(c)) {
+                    pointerMap.put(pointerId, c);
+                    applyTouch(c, px, py, true);
+                    vibrate();
+                }
+                // 点在按键外：什么都不做（锁定核心），更不触发下层鼠标
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                    Control c = pointerMap.get(e.getPointerId(i));
+                    if (c != null) applyTouch(c, e.getX(i), e.getY(i), false);
+                }
+                break;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_POINTER_UP:
+            case MotionEvent.ACTION_CANCEL: {
+                Control c = pointerMap.remove(pointerId);
+                if (c != null) release(c);
+                if (action == MotionEvent.ACTION_CANCEL) resetState();
+                break;
+            }
+            default:
+                break;
+        }
+        emit();
+        invalidate();
+        return true; // 永远消费，手柄模式锁定
+    }
+
+    private void handleEditTouch(int action, int pointerId, float px, float py) {
+        float w = getWidth(), h = getHeight();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN: {
+                // 顶部按钮区：左「恢复默认」右「完成」
+                if (py < h * 0.11f) {
+                    if (px > w * 0.78f) {
+                        saveLayout();
+                        setEditMode(false);
+                        if (listener != null) listener.onEditDone();
+                    } else if (px < w * 0.22f) {
+                        restoreDefaultLayout();
+                    }
+                    return;
+                }
+                editDrag = hit(px, py);
+                if (editDrag != null) {
+                    editOffX = px - cx(editDrag);
+                    editOffY = py - cy(editDrag);
+                }
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (editDrag != null && w > 0 && h > 0) {
+                    editDrag.x = clamp((px - editOffX) / w, 0.03f, 0.97f);
+                    editDrag.y = clamp((py - editOffY) / h, 0.05f, 0.95f);
+                    invalidate();
+                }
+                break;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL: {
+                if (editDrag != null) {
+                    editDrag = null;
+                    saveLayout(); // 松手即存，杀进程不丢
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    private void applyTouch(Control c, float px, float py, boolean isDown) {
+        float r = radiusOf(c);
+        switch (c.kind) {
+            case BUTTON: {
+                // 滑出按键 1.5 倍半径视为松开，滑回重新按下
+                c.pressed = Math.hypot(px - cx(c), py - cy(c)) <= r * 1.5f;
+                break;
+            }
+            case TRIGGER: {
+                // 扳机内纵向位置 = 深度：顶部 0.2 起步，底部 1.0
+                float t = (py - (cy(c) - r)) / (2f * r);
+                c.value = clamp(0.2f + 0.8f * t, 0f, 1f);
+                c.pressed = c.value > 0.05f;
+                break;
+            }
+            case STICK: {
+                float dx = (px - cx(c)) / r;
+                float dy = (py - cy(c)) / r;
+                float len = (float) Math.hypot(dx, dy);
+                if (len > 1f) {
+                    dx /= len;
+                    dy /= len;
+                }
+                c.knobX = dx;
+                c.knobY = dy;
+                c.pressed = len > 0.12f;
+                break;
+            }
+        }
+    }
+
+    private void release(Control c) {
+        c.pressed = false;
+        c.value = 0f;
+        c.knobX = 0f;
+        c.knobY = 0f;
+    }
+
+    private void vibrate() {
+        try {
+            Vibrator v = (Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
+            if (v != null && v.hasVibrator()) v.vibrate(12);
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------- 状态合成 ----------
+
+    private boolean isNeutral() {
+        for (Control c : controls) {
+            if (c.pressed || c.value > 0f || c.knobX != 0f || c.knobY != 0f) return false;
+        }
+        return true;
+    }
+
+    private void emit() {
+        if (listener == null) return;
+        int buttons = 0;
+        float lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+        for (Control c : controls) {
+            switch (c.kind) {
+                case BUTTON:
+                    if (c.pressed) buttons |= c.bit;
+                    break;
+                case TRIGGER:
+                    if (c.leftSide) lt = c.value; else rt = c.value;
+                    break;
+                case STICK: {
+                    float[] v = deadzone(c.knobX, -c.knobY); // 屏幕 y 向下，摇杆上推为正
+                    if (c.leftSide) {
+                        lx = v[0];
+                        ly = v[1];
+                    } else {
+                        rx = v[0];
+                        ry = v[1];
+                    }
+                    break;
+                }
+            }
+        }
+        listener.onState(buttons, lx, ly, rx, ry, lt, rt);
+        handler.removeCallbacks(repeatRunnable);
+        if (!isNeutral()) handler.postDelayed(repeatRunnable, 100);
+    }
+
+    /** 径向死区 0.12，死区外重映射到 0..1。 */
+    private static float[] deadzone(float x, float y) {
+        float len = (float) Math.hypot(x, y);
+        if (len <= 0.12f) return new float[]{0f, 0f};
+        float scaled = Math.min(1f, (len - 0.12f) / 0.88f);
+        return new float[]{x / len * scaled, y / len * scaled};
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    // ---------- 绘制 ----------
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        float w = getWidth(), h = getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        if (editMode) {
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(Color.argb(70, 0, 0, 0));
+            canvas.drawRect(0, 0, w, h, paint);
+            drawTopButton(canvas, w * 0.11f, h * 0.055f, "恢复默认");
+            drawTopButton(canvas, w * 0.89f, h * 0.055f, "完成");
+            paint.setColor(Color.WHITE);
+            paint.setTextSize(h * 0.032f);
+            paint.setTextAlign(Paint.Align.CENTER);
+            canvas.drawText("拖动按键改位置，松手自动保存", w / 2f, h * 0.065f, paint);
+        }
+
+        for (Control c : controls) {
+            float x = cx(c), y = cy(c), r = radiusOf(c);
+            switch (c.kind) {
+                case STICK: {
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(Color.argb(70, 255, 255, 255));
+                    canvas.drawCircle(x, y, r, paint);
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(2f);
+                    paint.setColor(Color.argb(160, 255, 255, 255));
+                    canvas.drawCircle(x, y, r, paint);
+                    float kx = x + c.knobX * r * 0.62f;
+                    float ky = y + c.knobY * r * 0.62f;
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(c.pressed
+                            ? Color.argb(210, 46, 204, 113)
+                            : Color.argb(150, 230, 235, 240));
+                    canvas.drawCircle(kx, ky, r * 0.42f, paint);
+                    drawLabel(canvas, c.label, kx, ky, r * 0.42f);
+                    break;
+                }
+                case TRIGGER: {
+                    // 竖胶囊 + 深度填充
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(Color.argb(80, 255, 255, 255));
+                    canvas.drawRoundRect(x - r * 0.85f, y - r, x + r * 0.85f, y + r,
+                            r * 0.5f, r * 0.5f, paint);
+                    if (c.value > 0f) {
+                        paint.setColor(Color.argb(200, 46, 204, 113));
+                        float top = y + r - 2f * r * c.value;
+                        canvas.drawRoundRect(x - r * 0.85f, top, x + r * 0.85f, y + r,
+                                r * 0.5f, r * 0.5f, paint);
+                    }
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(2f);
+                    paint.setColor(Color.argb(170, 255, 255, 255));
+                    canvas.drawRoundRect(x - r * 0.85f, y - r, x + r * 0.85f, y + r,
+                            r * 0.5f, r * 0.5f, paint);
+                    drawLabel(canvas, c.label, x, y, r * 0.7f);
+                    break;
+                }
+                default: {
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(c.pressed
+                            ? Color.argb(215, 46, 204, 113)
+                            : Color.argb(95, 30, 36, 44));
+                    canvas.drawCircle(x, y, r, paint);
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(editMode ? 3f : 2f);
+                    paint.setColor(editMode
+                            ? Color.argb(230, 255, 200, 60)
+                            : Color.argb(170, 255, 255, 255));
+                    canvas.drawCircle(x, y, r, paint);
+                    drawLabel(canvas, c.label, x, y, r);
+                    break;
+                }
+            }
+        }
+    }
+
+    private void drawTopButton(Canvas canvas, float cx, float cy, String text) {
+        float w = getWidth(), h = getHeight();
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(Color.argb(190, 22, 110, 62));
+        canvas.drawRoundRect(cx - w * 0.085f, cy - h * 0.04f,
+                cx + w * 0.085f, cy + h * 0.04f, h * 0.04f, h * 0.04f, paint);
+        paint.setColor(Color.WHITE);
+        paint.setTextSize(h * 0.034f);
+        paint.setTextAlign(Paint.Align.CENTER);
+        Paint.FontMetrics fm = paint.getFontMetrics();
+        canvas.drawText(text, cx, cy - (fm.ascent + fm.descent) / 2f, paint);
+    }
+
+    private void drawLabel(Canvas canvas, String label, float x, float y, float r) {
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(Color.WHITE);
+        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setTextSize(label.length() > 2 ? r * 0.52f : r * 0.72f);
+        Paint.FontMetrics fm = paint.getFontMetrics();
+        canvas.drawText(label, x, y - (fm.ascent + fm.descent) / 2f, paint);
+    }
+}

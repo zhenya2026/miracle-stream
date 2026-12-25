@@ -1,0 +1,756 @@
+package main
+
+// 推流管线：ffmpeg 子进程捕获+编码 -> 解析 AnnexB AU / Ogg Opus -> UDP 分片。
+// 包格式严格按 A 路 Protocol.java：视频 'MV' 24B 小端头、音频 'MA' 20B 小端头，
+// session_id 非零 u32，手机先 ping 登记源地址，收到正确 session 的 ping 前不推媒体。
+// 编码器厂商无关：NVENC -> AMF -> QSV -> libx264 逐个试编，配置可手动指定。
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	videoHeaderLen  = 24
+	audioHeaderLen  = 20
+	mediaPayloadMax = 1200
+	flagKeyframe    = 0x01
+	flagConfig      = 0x02
+	flagPing        = 0x80
+)
+
+type StreamParams struct {
+	Width        int
+	Height       int
+	FPS          int
+	BitrateKbps  int
+	Audio        bool
+	AudioFrameMs int
+	MaxFrag      int
+}
+
+func (p *StreamParams) normalize() {
+	if p.Width <= 0 || p.Width > 3840 {
+		p.Width = 2340
+	}
+	if p.Height <= 0 || p.Height > 2160 {
+		p.Height = 1080
+	}
+	p.Width &^= 1
+	p.Height &^= 1
+	if p.FPS <= 0 || p.FPS > 120 {
+		p.FPS = 60
+	}
+	if p.BitrateKbps <= 0 || p.BitrateKbps > 100000 {
+		p.BitrateKbps = 14000
+	}
+	if p.AudioFrameMs != 10 && p.AudioFrameMs != 20 {
+		p.AudioFrameMs = 10
+	}
+	if p.MaxFrag <= 0 || p.MaxFrag > mediaPayloadMax {
+		p.MaxFrag = mediaPayloadMax
+	}
+}
+
+type StreamManager struct {
+	h *Host
+
+	mu            sync.Mutex
+	running       bool
+	sessionID     uint32
+	owner         net.Conn
+	videoDst      *net.UDPAddr // ping 登记的回送地址，未登记为 nil（不推）
+	audioDst      *net.UDPAddr
+	params        StreamParams
+	encoderActual string
+	captureActual string
+	audioActual   string
+	startedAt     time.Time
+	cancel        context.CancelFunc
+	videoCancel   context.CancelFunc
+	lastIDR       time.Time
+
+	frameID   atomic.Uint32
+	audioSeq  atomic.Uint32
+	frames    atomic.Uint64
+	audioPkts atomic.Uint64
+	bytesSent atomic.Uint64
+
+	probeOnce   sync.Once
+	probeResult string
+	probeErr    error
+}
+
+func NewStreamManager(h *Host) *StreamManager {
+	return &StreamManager{h: h}
+}
+
+func findFFmpeg(cfg Config) string {
+	if cfg.FFmpegPath != "" {
+		if _, err := os.Stat(cfg.FFmpegPath); err == nil {
+			return cfg.FFmpegPath
+		}
+	}
+	name := "ffmpeg"
+	if runtime.GOOS == "windows" {
+		name = "ffmpeg.exe"
+	}
+	local := filepath.Join(exeDir(), name)
+	if _, err := os.Stat(local); err == nil {
+		return local
+	}
+	if p, err := exec.LookPath("ffmpeg"); err == nil {
+		return p
+	}
+	return ""
+}
+
+func encoderArgs(enc string, p StreamParams) []string {
+	br := fmt.Sprintf("%dk", p.BitrateKbps)
+	buf := fmt.Sprintf("%dk", max(250, p.BitrateKbps/2))
+	gop := fmt.Sprintf("%d", p.FPS*2)
+	common := []string{"-b:v", br, "-maxrate", br, "-bufsize", buf,
+		"-g", gop, "-bf", "0", "-profile:v", "high"}
+	switch enc {
+	case "h264_nvenc": // N 卡
+		return append([]string{"-c:v", enc, "-preset", "p1", "-tune", "ull",
+			"-rc", "cbr", "-zerolatency", "1"}, common...)
+	case "h264_amf": // A 卡（用户 9060XT）
+		return append([]string{"-c:v", enc, "-usage", "lowlatency",
+			"-quality", "speed", "-rc", "cbr"}, common...)
+	case "h264_qsv": // Intel 核显
+		return append([]string{"-c:v", enc, "-preset", "veryfast",
+			"-async_depth", "1"}, common...)
+	default: // libx264 软件兜底
+		return append([]string{"-c:v", "libx264", "-preset", "ultrafast",
+			"-tune", "zerolatency"}, common...)
+	}
+}
+
+// probeEncoder 试编选编码器（缓存）。手动指定优先，失败自动兜底并记录。
+func (s *StreamManager) probeEncoder(ffmpeg string) (string, error) {
+	s.probeOnce.Do(func() {
+		order := []string{"h264_nvenc", "h264_amf", "h264_qsv", "libx264"}
+		want := strings.ToLower(strings.TrimSpace(s.h.cfg.Encoder))
+		if want != "" && want != "auto" {
+			rest := []string{}
+			for _, e := range order {
+				if e != want {
+					rest = append(rest, e)
+				}
+			}
+			order = append([]string{want}, rest...)
+		}
+		available := map[string]bool{}
+		if out, err := exec.Command(ffmpeg, "-hide_banner", "-encoders").Output(); err == nil {
+			for _, e := range order {
+				if bytes.Contains(out, []byte(" "+e+" ")) {
+					available[e] = true
+				}
+			}
+		}
+		testParams := StreamParams{Width: 640, Height: 360, FPS: 30, BitrateKbps: 2000}
+		var lastErr error
+		for _, enc := range order {
+			if len(available) > 0 && !available[enc] {
+				log.Printf("编码器 %s：ffmpeg 未编译，跳过", enc)
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			args := []string{"-hide_banner", "-loglevel", "error",
+				"-f", "lavfi", "-i", "testsrc=size=640x360:rate=30",
+				"-frames:v", "5", "-vf", "format=nv12"}
+			args = append(args, encoderArgs(enc, testParams)...)
+			args = append(args, "-f", "null", "-")
+			out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
+			cancel()
+			if err == nil {
+				s.probeResult = enc
+				if want != "" && want != "auto" && enc != want {
+					log.Printf("警告：手动指定编码器 %s 不可用，已兜底为 %s", want, enc)
+				} else {
+					log.Printf("编码器探测：选用 %s", enc)
+				}
+				return
+			}
+			lastErr = fmt.Errorf("%s 试编失败：%s", enc, tail(string(out), 200))
+			log.Printf("编码器 %s 不可用：%v", enc, lastErr)
+		}
+		s.probeErr = fmt.Errorf("没有可用 H264 编码器（NVENC/AMF/QSV/x264 全失败）：%v", lastErr)
+	})
+	return s.probeResult, s.probeErr
+}
+
+func tail(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) > n {
+		return s[len(s)-n:]
+	}
+	return s
+}
+
+func captureArgs(capture string, p StreamParams) ([]string, string) {
+	scale := fmt.Sprintf("scale=%d:%d,format=nv12", p.Width, p.Height)
+	switch capture {
+	case "testsrc":
+		return []string{"-re", "-f", "lavfi", "-i",
+			fmt.Sprintf("testsrc2=size=%dx%d:rate=%d", p.Width, p.Height, p.FPS),
+			"-vf", "format=nv12"}, "testsrc"
+	case "gdigrab":
+		return []string{"-f", "gdigrab", "-framerate", fmt.Sprint(p.FPS),
+			"-draw_mouse", "1", "-i", "desktop", "-vf", scale}, "gdigrab"
+	default: // ddagrab：DXGI Desktop Duplication
+		return []string{"-f", "lavfi", "-i",
+			fmt.Sprintf("ddagrab=output_idx=0:framerate=%d", p.FPS),
+			"-vf", "hwdownload,format=bgra," + scale}, "ddagrab"
+	}
+}
+
+// detectAudioDevice 找系统声音回环设备。原生 ffmpeg 无 WASAPI loopback 输入；
+// 可用路径：virtual-audio-capturer / VB-CABLE 的 CABLE Output / Stereo Mix。
+func detectAudioDevice(ffmpeg string, cfg Config) string {
+	if cfg.AudioDevice != "" {
+		return cfg.AudioDevice
+	}
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, ffmpeg, "-hide_banner",
+		"-list_devices", "true", "-f", "dshow", "-i", "dummy").CombinedOutput()
+	text := string(out)
+	known := []string{"virtual-audio-capturer", "CABLE Output", "Stereo Mix",
+		"立体声混音", "Voicemeeter Out"}
+	for _, k := range known {
+		for _, line := range strings.Split(text, "\n") {
+			if strings.Contains(line, k) {
+				if i := strings.Index(line, `"`); i >= 0 {
+					if j := strings.Index(line[i+1:], `"`); j >= 0 {
+						return line[i+1 : i+1+j]
+					}
+				}
+				return k
+			}
+		}
+	}
+	return ""
+}
+
+func randomSessionID() uint32 {
+	for {
+		b := make([]byte, 4)
+		_, _ = rand.Read(b)
+		if id := binary.LittleEndian.Uint32(b); id != 0 {
+			return id
+		}
+	}
+}
+
+func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, error) {
+	p.normalize()
+	ffmpeg := findFFmpeg(s.h.cfg)
+	if ffmpeg == "" {
+		return nil, fmt.Errorf("电脑没找到 ffmpeg，无法推流：请把 ffmpeg.exe 放到主机程序同目录（见 README）")
+	}
+	enc, err := s.probeEncoder(ffmpeg)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("已在推流中，先停止再重新开始")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.running = true
+	s.sessionID = randomSessionID()
+	s.owner = owner
+	s.videoDst, s.audioDst = nil, nil // 等手机 ping 登记后才推媒体
+	s.params = p
+	s.encoderActual = enc
+	s.startedAt = time.Now()
+	s.cancel = cancel
+	sessionID := s.sessionID
+	s.mu.Unlock()
+
+	capture := strings.ToLower(s.h.cfg.Capture)
+	if capture == "auto" {
+		if runtime.GOOS == "windows" {
+			capture = "ddagrab"
+		} else {
+			capture = "testsrc"
+		}
+	}
+	go s.videoLoop(ctx, ffmpeg, enc, capture, p)
+	audioNote := "音频未启用"
+	if p.Audio && s.h.cfg.AudioEnabled {
+		audioNote = s.startAudio(ctx, ffmpeg, capture, p)
+	}
+	s.mu.Lock()
+	s.audioActual = audioNote
+	s.captureActual = capture
+	s.mu.Unlock()
+
+	log.Printf("开始推流：%dx%d@%d %dkbps 编码器=%s 捕获=%s 音频=%s session=%d",
+		p.Width, p.Height, p.FPS, p.BitrateKbps, enc, capture, audioNote, sessionID)
+	return map[string]any{
+		"type": "stream_started", "session_id": sessionID,
+		"width": p.Width, "height": p.Height, "fps": p.FPS,
+		"bitrate_kbps": p.BitrateKbps, "encoder": enc, "capture": capture,
+		"audio": map[string]any{"sample_rate": 48000, "channels": 2,
+			"frame_ms": p.AudioFrameMs, "device": audioNote},
+		"message": "推流已开始，编码器 " + enc,
+	}, nil
+}
+
+// videoLoop 管理视频 ffmpeg 进程：ddagrab 快速失败降级 gdigrab；
+// request_idr 通过取消当前进程重启管线实现（新进程首帧即 IDR+SPS/PPS）。
+func (s *StreamManager) videoLoop(ctx context.Context, ffmpeg, enc, capture string, p StreamParams) {
+	allowFallback := capture == "ddagrab"
+	for {
+		vctx, vcancel := context.WithCancel(ctx)
+		s.mu.Lock()
+		s.videoCancel = vcancel
+		s.mu.Unlock()
+		start := time.Now()
+		err := s.runVideoOnce(vctx, ffmpeg, enc, capture, p)
+		vcancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if vctx.Err() != nil {
+			// 被 request_idr 取消：重启管线出 IDR
+			log.Printf("重启视频管线（IDR 请求）")
+			continue
+		}
+		log.Printf("ffmpeg 视频进程退出：%v", err)
+		if allowFallback && time.Since(start) < 3*time.Second {
+			log.Printf("ddagrab 捕获失败，自动降级 gdigrab 重试")
+			capture = "gdigrab"
+			allowFallback = false
+			s.mu.Lock()
+			s.captureActual = capture
+			s.mu.Unlock()
+			continue
+		}
+		s.Stop("视频管线退出")
+		return
+	}
+}
+
+func (s *StreamManager) runVideoOnce(ctx context.Context, ffmpeg, enc, capture string, p StreamParams) error {
+	args := []string{"-hide_banner", "-loglevel", "warning",
+		"-fflags", "nobuffer", "-flags", "low_delay"}
+	capArgs, _ := captureArgs(capture, p)
+	args = append(args, capArgs...)
+	args = append(args, "-r", fmt.Sprint(p.FPS), "-an")
+	args = append(args, encoderArgs(enc, p)...)
+	args = append(args, "-f", "h264", "pipe:1")
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	s.pumpH264(stdout)
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("%v %s", err, tail(stderr.String(), 300))
+	}
+	return nil
+}
+
+func (s *StreamManager) RequestIDR() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running || time.Since(s.lastIDR) < time.Second {
+		return
+	}
+	s.lastIDR = time.Now()
+	if s.videoCancel != nil {
+		s.videoCancel()
+	}
+}
+
+func (s *StreamManager) startAudio(ctx context.Context, ffmpeg, capture string, p StreamParams) string {
+	var input []string
+	var note string
+	if capture == "testsrc" {
+		input = []string{"-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"}
+		note = "自测正弦音"
+	} else {
+		dev := detectAudioDevice(ffmpeg, s.h.cfg)
+		if dev == "" {
+			log.Printf("未找到系统声音回环设备，视频-only（装 virtual-audio-capturer 或 VB-CABLE 后可有声，见 README）")
+			return "无回环设备，视频-only"
+		}
+		input = []string{"-f", "dshow", "-i", "audio=" + dev}
+		note = dev
+	}
+	args := []string{"-hide_banner", "-loglevel", "warning", "-fflags", "nobuffer"}
+	args = append(args, input...)
+	args = append(args, "-vn", "-c:a", "libopus", "-b:a", "128k",
+		"-ar", "48000", "-ac", "2",
+		"-frame_duration", fmt.Sprint(p.AudioFrameMs),
+		"-application", "lowdelay", "-f", "ogg", "pipe:1")
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "音频启动失败：" + err.Error()
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return "音频启动失败：" + err.Error()
+	}
+	go func() {
+		s.pumpOggOpus(stdout, p.AudioFrameMs)
+		if err := cmd.Wait(); err != nil && ctx.Err() == nil {
+			log.Printf("ffmpeg 音频进程退出：%v %s", err, tail(stderr.String(), 300))
+		}
+	}()
+	return note
+}
+
+func (s *StreamManager) Stop(reason string) {
+	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		return
+	}
+	cancel := s.cancel
+	s.running = false
+	s.sessionID = 0
+	s.owner = nil
+	s.videoDst, s.audioDst = nil, nil
+	s.mu.Unlock()
+	log.Printf("停止推流：%s", reason)
+	if cancel != nil {
+		cancel()
+	}
+	s.h.input.ReleaseAll()
+}
+
+func (s *StreamManager) Status() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := map[string]any{
+		"running": s.running, "encoder": s.encoderActual,
+		"capture": s.captureActual, "audio": s.audioActual,
+		"frames": s.frames.Load(), "audio_packets": s.audioPkts.Load(),
+		"bytes_sent": s.bytesSent.Load(),
+	}
+	if s.running {
+		st["session_id"] = s.sessionID
+		st["width"] = s.params.Width
+		st["height"] = s.params.Height
+		st["fps"] = s.params.FPS
+		st["bitrate_kbps"] = s.params.BitrateKbps
+		st["uptime_sec"] = int(time.Since(s.startedAt).Seconds())
+		if s.videoDst != nil {
+			st["client_video_udp"] = s.videoDst.String()
+		}
+		if s.audioDst != nil {
+			st["client_audio_udp"] = s.audioDst.String()
+		}
+	}
+	return st
+}
+
+// ---- UDP ping 登记 + 媒体发送（A 路包格式） ----
+
+func (h *Host) mediaReadLoop(conn *net.UDPConn, kind string) {
+	buf := make([]byte, 2048)
+	for {
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if n < 8 || buf[0] != 'M' || buf[2] != protocolVersion ||
+			buf[3]&flagPing == 0 {
+			continue
+		}
+		session := binary.LittleEndian.Uint32(buf[4:8])
+		s := h.stream
+		s.mu.Lock()
+		ok := s.running && session != 0 && session == s.sessionID
+		if ok {
+			if kind == "视频" && buf[1] == 'V' {
+				s.videoDst = addr
+			} else if kind == "音频" && buf[1] == 'A' {
+				s.audioDst = addr
+			} else {
+				ok = false
+			}
+		}
+		s.mu.Unlock()
+		if ok { // 回送一个 ping 包作确认（手机端忽略即可）
+			pong := make([]byte, n)
+			copy(pong, buf[:n])
+			_, _ = conn.WriteToUDP(pong, addr)
+		}
+	}
+}
+
+func (s *StreamManager) sendVideo(flags byte, frameID, tsMs uint32, au []byte) {
+	s.mu.Lock()
+	dst, session, maxFrag := s.videoDst, s.sessionID, s.params.MaxFrag
+	s.mu.Unlock()
+	if dst == nil || session == 0 {
+		return // 手机还没 ping 登记，不推媒体
+	}
+	for _, pkt := range buildVideoPackets(session, flags, frameID, tsMs, au, maxFrag) {
+		if _, err := s.h.videoUDP.WriteToUDP(pkt, dst); err == nil {
+			s.bytesSent.Add(uint64(len(pkt)))
+		}
+	}
+}
+
+// buildVideoPackets 按 A 路格式组视频分片包（纯函数，便于单测）。
+func buildVideoPackets(session uint32, flags byte, frameID, tsMs uint32, au []byte, maxFrag int) [][]byte {
+	if maxFrag <= 0 || maxFrag > mediaPayloadMax {
+		maxFrag = mediaPayloadMax
+	}
+	fragCount := (len(au) + maxFrag - 1) / maxFrag
+	if fragCount == 0 {
+		fragCount = 1
+	}
+	pkts := make([][]byte, 0, fragCount)
+	for i := 0; i < fragCount; i++ {
+		start := i * maxFrag
+		end := min(start+maxFrag, len(au))
+		chunk := au[start:end]
+		pkt := make([]byte, videoHeaderLen+len(chunk))
+		pkt[0], pkt[1], pkt[2], pkt[3] = 'M', 'V', protocolVersion, flags
+		binary.LittleEndian.PutUint32(pkt[4:8], session)
+		binary.LittleEndian.PutUint32(pkt[8:12], frameID)
+		binary.LittleEndian.PutUint16(pkt[12:14], uint16(i))
+		binary.LittleEndian.PutUint16(pkt[14:16], uint16(fragCount))
+		binary.LittleEndian.PutUint32(pkt[16:20], tsMs)
+		binary.LittleEndian.PutUint16(pkt[20:22], uint16(len(chunk)))
+		copy(pkt[videoHeaderLen:], chunk)
+		pkts = append(pkts, pkt)
+	}
+	return pkts
+}
+
+func (s *StreamManager) sendAudio(opus []byte, tsSamples uint32, durationSamples int) {
+	s.mu.Lock()
+	dst, session := s.audioDst, s.sessionID
+	s.mu.Unlock()
+	if dst == nil || session == 0 {
+		return
+	}
+	pkt := buildAudioPacket(session, s.audioSeq.Add(1), tsSamples, opus, durationSamples)
+	if _, err := s.h.audioUDP.WriteToUDP(pkt, dst); err == nil {
+		s.bytesSent.Add(uint64(len(pkt)))
+		s.audioPkts.Add(1)
+	}
+}
+
+// buildAudioPacket 按 A 路格式组音频包（纯函数，便于单测）。
+func buildAudioPacket(session, seq, tsSamples uint32, opus []byte, durationSamples int) []byte {
+	pkt := make([]byte, audioHeaderLen+len(opus))
+	pkt[0], pkt[1], pkt[2], pkt[3] = 'M', 'A', protocolVersion, 0
+	binary.LittleEndian.PutUint32(pkt[4:8], session)
+	binary.LittleEndian.PutUint32(pkt[8:12], seq)
+	binary.LittleEndian.PutUint32(pkt[12:16], tsSamples)
+	binary.LittleEndian.PutUint16(pkt[16:18], uint16(len(opus)))
+	binary.LittleEndian.PutUint16(pkt[18:20], uint16(durationSamples))
+	copy(pkt[audioHeaderLen:], opus)
+	return pkt
+}
+
+// ---- H264 AnnexB -> AU ----
+
+func (s *StreamManager) pumpH264(r io.Reader) {
+	reader := bufio.NewReaderSize(r, 256*1024)
+	var buf []byte
+	chunk := make([]byte, 64*1024)
+	var au bytes.Buffer
+	auHasSlice, auKey, auConfig := false, false, false
+	flush := func() {
+		if au.Len() == 0 {
+			return
+		}
+		var flags byte
+		if auKey {
+			flags |= flagKeyframe
+		}
+		if auConfig {
+			flags |= flagConfig
+		}
+		ts := uint32(time.Since(s.startedAt).Milliseconds())
+		s.sendVideo(flags, s.frameID.Add(1), ts, au.Bytes())
+		s.frames.Add(1)
+		au.Reset()
+		auHasSlice, auKey, auConfig = false, false, false
+	}
+	for {
+		n, err := reader.Read(chunk)
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+			for {
+				nal, rest, ok := extractNAL(buf)
+				if !ok {
+					break
+				}
+				buf = rest
+				if len(nal) == 0 {
+					continue
+				}
+				nalType := nal[0] & 0x1F
+				isSlice := nalType == 1 || nalType == 5
+				if auHasSlice && (nalType == 9 || nalType == 7 ||
+					(isSlice && firstMBInSlice(nal) == 0)) {
+					flush()
+				}
+				au.Write([]byte{0, 0, 0, 1})
+				au.Write(nal)
+				if isSlice {
+					auHasSlice = true
+				}
+				if nalType == 5 {
+					auKey = true
+				}
+				if nalType == 7 || nalType == 8 {
+					auConfig = true
+				}
+			}
+			if len(buf) > 8<<20 {
+				buf = buf[:0]
+			}
+		}
+		if err != nil {
+			flush()
+			return
+		}
+	}
+}
+
+func extractNAL(buf []byte) (nal, rest []byte, ok bool) {
+	start, startLen := findStartCode(buf, 0)
+	if start < 0 {
+		return nil, buf, false
+	}
+	next, _ := findStartCode(buf, start+startLen)
+	if next < 0 {
+		return nil, buf, false
+	}
+	end := next
+	for end > start+startLen && buf[end-1] == 0 {
+		end--
+	}
+	return buf[start+startLen : end], buf[next:], true
+}
+
+func findStartCode(buf []byte, from int) (pos, length int) {
+	for i := from; i+2 < len(buf); i++ {
+		if buf[i] == 0 && buf[i+1] == 0 {
+			if buf[i+2] == 1 {
+				return i, 3
+			}
+			if i+3 < len(buf) && buf[i+2] == 0 && buf[i+3] == 1 {
+				return i, 4
+			}
+		}
+	}
+	return -1, 0
+}
+
+func firstMBInSlice(nal []byte) int {
+	if len(nal) < 2 {
+		return -1
+	}
+	rbsp := make([]byte, 0, len(nal)-1)
+	zeros := 0
+	for _, b := range nal[1:] {
+		if zeros >= 2 && b == 3 {
+			zeros = 0
+			continue
+		}
+		rbsp = append(rbsp, b)
+		if b == 0 {
+			zeros++
+		} else {
+			zeros = 0
+		}
+	}
+	bitPos := 0
+	readBit := func() int {
+		if bitPos/8 >= len(rbsp) {
+			return 0
+		}
+		bit := (rbsp[bitPos/8] >> (7 - uint(bitPos%8))) & 1
+		bitPos++
+		return int(bit)
+	}
+	leadingZeros := 0
+	for readBit() == 0 && leadingZeros < 32 {
+		leadingZeros++
+	}
+	value := (1 << leadingZeros) - 1
+	for i := 0; i < leadingZeros; i++ {
+		value += readBit() << (leadingZeros - 1 - i)
+	}
+	return value
+}
+
+// ---- Ogg Opus -> 裸 Opus 帧 ----
+
+func (s *StreamManager) pumpOggOpus(r io.Reader, frameMs int) {
+	reader := bufio.NewReaderSize(r, 64*1024)
+	var packet []byte
+	skippedHeaders := 0
+	duration := 48 * frameMs // 48kHz 下每帧采样数（10ms=480）
+	var tsSamples uint32
+	for {
+		header := make([]byte, 27)
+		if _, err := io.ReadFull(reader, header); err != nil {
+			return
+		}
+		if string(header[0:4]) != "OggS" {
+			return
+		}
+		segCount := int(header[26])
+		segTable := make([]byte, segCount)
+		if _, err := io.ReadFull(reader, segTable); err != nil {
+			return
+		}
+		for _, segLen := range segTable {
+			seg := make([]byte, int(segLen))
+			if _, err := io.ReadFull(reader, seg); err != nil {
+				return
+			}
+			packet = append(packet, seg...)
+			if segLen < 255 {
+				if skippedHeaders < 2 {
+					skippedHeaders++
+				} else if len(packet) > 0 {
+					s.sendAudio(packet, tsSamples, duration)
+					tsSamples += uint32(duration)
+				}
+				packet = packet[:0]
+			}
+		}
+	}
+}

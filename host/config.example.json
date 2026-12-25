@@ -1,0 +1,1 @@
+{"audio_device":"","audio_enabled":true,"audio_port":47992,"capture":"auto","control_port":47990,"discovery_port":47995,"dry_run_power":false,"encoder":"auto","ffmpeg_path":"","gamepad_mode":"auto","host":"0.0.0.0","max_upload_bytes":2147483648,"mic_device":"CABLE Input","mic_python":"python","mic_sink":"pyaudio","share_dir":"","token":"","video_port":47991,"web_port":47996}

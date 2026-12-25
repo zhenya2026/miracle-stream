@@ -1,6 +1,7 @@
 package com.miracle.stream;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.ClipboardManager;
@@ -9,7 +10,9 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -25,13 +28,25 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.Locale;
-import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** 傻瓜式界面：打开自动扫描 → 点电脑卡片 → 自动配对/启动会话。日志收进高级区。 */
+/** 傻瓜式界面：打开自动发现 → 点电脑卡片 → 输配对码（首次）→ 启动串流。日志收进高级区。
+ *
+ * 两端自研协议端口（与 Protocol.java 对齐，改端口必须两端同步）：
+ *   控制 TCP 47990：配对鉴权/输入/文件/剪贴板/麦克风/关机（与电脑小助手共用）。
+ *   视频 UDP 47991、音频 UDP 47992：电脑→手机，手机先 ping 电脑据源地址回送。
+ *   发现 UDP 47995：手机广播 MIRACLE_DISCOVER、主机单播回复 JSON（名称+IP），
+ *                   与 host/discovery.go 对齐；仅局域网，路由器不用转发。实现收在
+ *                   HostScanner 内部，本界面只收 Callback 结果。
+ * 5G/外网直连时路由器转发 TCP 47990 + UDP 47991 + UDP 47992 到电脑内网 IP。
+ */
 public class MainActivity extends Activity {
+    static final int PORT_DISCOVERY_UDP = 47995; // 与 host/discovery.go 对齐
+    static final int PORT_CONTROL_TCP = 47990;
+    static final int PORT_VIDEO_UDP = 47991;
+    static final int PORT_AUDIO_UDP = 47992;
     private static final int BG = Color.rgb(15, 17, 21);
     private static final int CARD = Color.rgb(28, 32, 39);
     private static final int CARD_LINE = Color.rgb(52, 58, 68);
@@ -47,16 +62,17 @@ public class MainActivity extends Activity {
     private volatile boolean busy;
     private volatile boolean scanning;
     private boolean streamedOnce;
-    private String pin;
+    private boolean suppressAutoRemoteOnce; // 从串流页回来那次扫描不自动重连远程，防循环
 
     private TextView statusView;
     private ProgressBar spinner;
     private LinearLayout hostList;
     private TextView emptyView;
     private Button rescanButton;
-    private LinearLayout pinPanel;
-    private TextView pinView;
     private LinearLayout advancedPanel;
+    private EditText remoteHostInput;
+    private EditText remoteCodeInput;
+    private Button autoRemoteButton;
     private EditText ipInput;
     private TextView logView;
     private ScrollView logScroll;
@@ -64,7 +80,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        newPin();
 
         ScrollView page = new ScrollView(this);
         page.setBackgroundColor(BG);
@@ -76,7 +91,7 @@ public class MainActivity extends Activity {
 
         TextView title = text("连接电脑", 30, TEXT, true);
         root.addView(title);
-        TextView sub = text("手机和电脑连同一个 WiFi，电脑上星核开着就行", 14, SUB, false);
+        TextView sub = text("手机和电脑连同一个 WiFi，电脑上打开奇迹串流主机程序就行", 14, SUB, false);
         sub.setPadding(0, dp(6), 0, dp(22));
         root.addView(sub);
 
@@ -92,26 +107,75 @@ public class MainActivity extends Activity {
         statusCard.addView(statusRow);
         root.addView(statusCard, withBottom(matchWrap(), 16));
 
-        pinPanel = card();
-        pinPanel.setVisibility(View.GONE);
-        TextView pinHint = text("在电脑星核里输入这个 PIN", 15, SUB, false);
-        pinHint.setGravity(Gravity.CENTER);
-        pinPanel.addView(pinHint);
-        pinView = text(pin, 56, ACCENT, true);
-        pinView.setGravity(Gravity.CENTER);
-        pinView.setLetterSpacing(0.25f);
-        pinPanel.addView(pinView);
-        root.addView(pinPanel, withBottom(matchWrap(), 16));
-
         hostList = new LinearLayout(this);
         hostList.setOrientation(LinearLayout.VERTICAL);
         root.addView(hostList);
 
-        emptyView = text("还没发现电脑，确认星核开着、连的是同一个 WiFi", 15, SUB, false);
+        emptyView = text("还没发现电脑，确认主机程序开着、连的是同一个 WiFi", 15, SUB, false);
         emptyView.setGravity(Gravity.CENTER);
         emptyView.setPadding(dp(8), dp(18), dp(8), dp(18));
         emptyView.setVisibility(View.GONE);
         root.addView(emptyView);
+
+        // 5G/外网直连卡：域名或公网 IP + 配对码，记住；局域网扫不到自动切这里
+        LinearLayout remoteCard = card();
+        remoteCard.addView(text("5G / 外网直连", 18, TEXT, true));
+        TextView remoteHint = text("在外面用 5G 连家里电脑：填 DDNS 域名或公网 IP，"
+                + "配对码和电脑主机程序上显示的一致", 13, SUB, false);
+        remoteHint.setPadding(0, dp(4), 0, dp(8));
+        remoteCard.addView(remoteHint);
+        remoteHostInput = new EditText(this);
+        remoteHostInput.setHint("域名或公网 IP，如 home.example.com");
+        remoteHostInput.setHintTextColor(SUB);
+        remoteHostInput.setTextColor(TEXT);
+        remoteHostInput.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_URI);
+        remoteHostInput.setText(getSharedPreferences("remote", MODE_PRIVATE)
+                .getString("host", ""));
+        remoteCard.addView(remoteHostInput, matchWrap());
+        remoteCodeInput = new EditText(this);
+        remoteCodeInput.setHint("配对码/口令（电脑主机程序上显示）");
+        remoteCodeInput.setHintTextColor(SUB);
+        remoteCodeInput.setTextColor(TEXT);
+        remoteCodeInput.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        remoteCodeInput.setText(getSharedPreferences("helper", MODE_PRIVATE)
+                .getString("token", ""));
+        remoteCard.addView(remoteCodeInput, matchWrap());
+        remoteCard.addView(bigButton("连接远程电脑", true, v -> {
+            String host = remoteHostInput.getText().toString().trim();
+            String code = remoteCodeInput.getText().toString().trim();
+            if (host.isEmpty()) {
+                Toast.makeText(this, "先填域名或公网 IP", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            saveRemote(host, code);
+            connect(host, "远程电脑", true, code);
+        }), withBottom(matchWrap(), 8));
+        LinearLayout remoteRow = new LinearLayout(this);
+        remoteRow.setOrientation(LinearLayout.HORIZONTAL);
+        autoRemoteButton = smallButton(autoRemoteLabel(), v -> {
+            boolean on = !getSharedPreferences("remote", MODE_PRIVATE)
+                    .getBoolean("auto", true);
+            getSharedPreferences("remote", MODE_PRIVATE).edit()
+                    .putBoolean("auto", on).apply();
+            autoRemoteButton.setText(autoRemoteLabel());
+        });
+        remoteRow.addView(autoRemoteButton);
+        remoteRow.addView(smallButton("路由器端口说明", v -> showPortDialog()));
+        // 边填边记：没点连接、切出去回来也不丢；扫不到自动连远程也用这份
+        TextWatcher saveWatcher = new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void afterTextChanged(Editable e) {
+                saveRemote(remoteHostInput.getText().toString().trim(),
+                        remoteCodeInput.getText().toString().trim());
+            }
+        };
+        remoteHostInput.addTextChangedListener(saveWatcher);
+        remoteCodeInput.addTextChangedListener(saveWatcher);
+        remoteCard.addView(remoteRow);
+        root.addView(remoteCard, withBottom(matchWrap(), 16));
 
         LinearLayout setRow = new LinearLayout(this);
         setRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -137,7 +201,7 @@ public class MainActivity extends Activity {
         setRow.addView(brBtn, brLp);
         root.addView(setRow, withBottom(matchWrap(), 10));
 
-        rescanButton = bigButton("重新扫描", false, v -> startScan());
+        rescanButton = bigButton("重新扫描", false, v -> { suppressAutoRemoteOnce = false; startScan(); });
         root.addView(rescanButton, withBottom(matchWrap(), 10));
 
         Button advancedToggle = bigButton("高级 ▾", false, v -> {
@@ -149,7 +213,7 @@ public class MainActivity extends Activity {
 
         advancedPanel = card();
         advancedPanel.setVisibility(View.GONE);
-        TextView manualHint = text("手动输入电脑 IP", 14, SUB, false);
+        TextView manualHint = text("手动输入电脑 IP / 域名", 14, SUB, false);
         advancedPanel.addView(manualHint);
         ipInput = new EditText(this);
         ipInput.setHint("如 192.168.1.31");
@@ -164,7 +228,7 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "先填电脑 IP", Toast.LENGTH_SHORT).show();
                 return;
             }
-            connect(ip, ip);
+            connect(ip, ip, false, savedPairCode(ip));
         }), withBottom(matchWrap(), 8));
         LinearLayout logRow = new LinearLayout(this);
         logRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -210,6 +274,7 @@ public class MainActivity extends Activity {
         // 从串流页回来：重新扫描，方便一键重连
         if (streamedOnce && !busy) {
             streamedOnce = false;
+            suppressAutoRemoteOnce = true; // 刚手动退出，别又自动连回去
             setStatus("已断开串流，重新扫描电脑…", true);
             startScan();
         }
@@ -224,7 +289,7 @@ public class MainActivity extends Activity {
         hostList.removeAllViews();
         emptyView.setVisibility(View.GONE);
         scanning = true;
-        setStatus("正在扫描局域网里的电脑…", true);
+        setStatus("正在发现局域网里的电脑…", true);
         scanner = new HostScanner(this, this::appendLog, new HostScanner.Callback() {
             @Override
             public void onFound(String ip, String hostname, String source) {
@@ -239,9 +304,23 @@ public class MainActivity extends Activity {
                     if (foundCount > 0) {
                         setStatus("发现 " + foundCount + " 台电脑，点卡片连接", false);
                     } else if (!cancelled) {
-                        emptyView.setVisibility(View.VISIBLE);
-                        setStatus("没发现电脑", false);
+                        // 局域网扫不到：填过远程主机且开了自动切换，就直接切远程连接
+                        String remoteHost = getSharedPreferences("remote", MODE_PRIVATE)
+                                .getString("host", "").trim();
+                        boolean auto = getSharedPreferences("remote", MODE_PRIVATE)
+                                .getBoolean("auto", true);
+                        if (auto && !remoteHost.isEmpty() && !suppressAutoRemoteOnce) {
+                            setStatus("局域网没发现电脑，自动切远程连接…", true);
+                            appendLog("局域网未发现主机，自动切远程 " + remoteHost);
+                            connect(remoteHost, "远程电脑", true,
+                                    getSharedPreferences("helper", MODE_PRIVATE)
+                                            .getString("token", ""));
+                        } else {
+                            emptyView.setVisibility(View.VISIBLE);
+                            setStatus("没发现电脑", false);
+                        }
                     }
+                    suppressAutoRemoteOnce = false;
                 });
             }
         });
@@ -253,7 +332,11 @@ public class MainActivity extends Activity {
         String name = hostname == null || hostname.trim().isEmpty() ? "电脑" : hostname.trim();
         LinearLayout card = card();
         card.setClickable(true);
-        card.setOnClickListener(v -> connect(ip, name));
+        card.setOnClickListener(v -> connect(ip, name, false, savedPairCode(ip)));
+        card.setOnLongClickListener(v -> {
+            showPairCodeDialog(ip, name, false);
+            return true;
+        });
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -264,7 +347,7 @@ public class MainActivity extends Activity {
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setPadding(dp(14), 0, dp(10), 0);
         texts.addView(text(name, 19, TEXT, true));
-        texts.addView(text(ip + " · 在线", 14, ACCENT, false));
+        texts.addView(text(ip + " · 在线（长按改配对码）", 14, ACCENT, false));
         row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView go = text("连接 ›", 17, ACCENT, true);
         row.addView(go);
@@ -273,55 +356,132 @@ public class MainActivity extends Activity {
         if (!busy) setStatus("发现电脑，点卡片连接", scanning);
     }
 
-    // ---------- 一键连接：查主机 →（需要时）配对 → 应用列表 → 启动会话 ----------
+    // ---------- 配对码 / 远程设置 ----------
 
-    private void connect(String ip, String name) {
+    private String savedPairCode(String host) {
+        return getSharedPreferences("pair", MODE_PRIVATE).getString(host, "");
+    }
+
+    private void saveRemote(String host, String code) {
+        getSharedPreferences("remote", MODE_PRIVATE).edit().putString("host", host).apply();
+        if (!code.isEmpty()) {
+            getSharedPreferences("helper", MODE_PRIVATE).edit()
+                    .putString("token", code).apply();
+            getSharedPreferences("pair", MODE_PRIVATE).edit()
+                    .putString(host, code).apply();
+        }
+    }
+
+    private String autoRemoteLabel() {
+        boolean on = getSharedPreferences("remote", MODE_PRIVATE).getBoolean("auto", true);
+        return "扫不到自动连远程：" + (on ? "开" : "关");
+    }
+
+    /** 首次连接/长按卡片：输入电脑主机程序上显示的配对码。 */
+    private void showPairCodeDialog(String host, String name, boolean remote) {
+        EditText input = new EditText(this);
+        input.setHint("配对码/口令");
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setText(savedPairCode(host));
+        new AlertDialog.Builder(this)
+                .setTitle("输入配对码")
+                .setMessage("配对码在电脑端主机程序界面上显示，填进来就能连「" + name
+                        + "」，以后这台电脑不用再填。")
+                .setView(input)
+                .setPositiveButton("连接", (d, w) -> {
+                    String code = input.getText().toString().trim();
+                    if (code.isEmpty()) {
+                        Toast.makeText(this, "先填配对码", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    connect(host, name, remote, code);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showPortDialog() {
+        String msg = "在家里路由器里做端口转发，转发到电脑的内网 IP（如 192.168.1.31）：\n\n"
+                + "• TCP " + PORT_CONTROL_TCP + "（控制：配对/键鼠手柄/文件/剪贴板/关机）\n"
+                + "• UDP " + PORT_VIDEO_UDP + "（视频画面）\n"
+                + "• UDP " + PORT_AUDIO_UDP + "（声音）\n\n"
+                + "就这三条。局域网发现走 UDP " + PORT_DISCOVERY_UDP
+                + " 广播，只在家里 WiFi 内用，路由器不用转发。\n\n"
+                + "另外两件事：\n"
+                + "1. 电脑内网 IP 最好在路由器里固定（DHCP 静态绑定），免得转发失效。\n"
+                + "2. 家里宽带要有公网 IP；没有的话开 DDNS 也连不上，先找运营商要公网 IP。"
+                + "域名填 DDNS 域名即可，IP 变了自动跟上。\n\n"
+                + "5G 下建议画质先降一档，稳了再往上加。";
+        new AlertDialog.Builder(this)
+                .setTitle("路由器端口说明")
+                .setMessage(msg)
+                .setPositiveButton("知道了", null)
+                .show();
+    }
+
+    // ---------- 一键连接：查主机 →（需要时）配对码鉴权 → 启动会话 ----------
+    // Probe 为自研协议垫片：pair(String) 用电脑端显示的配对码鉴权并保存主机
+    // 下发的持久口令；hasStoredServerCert() = 本地已存该主机口令，可免码直连。
+
+    private void connect(String ip, String name, boolean remote, String pairCode) {
         if (busy) {
             Toast.makeText(this, "正在连接，稍等", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String code = pairCode == null ? "" : pairCode.trim();
+        if (code.isEmpty()) {
+            // 没存过配对码：先让用户填电脑上显示的码，填完再连
+            showPairCodeDialog(ip, name, remote);
             return;
         }
         if (scanner != null && scanner.isRunning()) scanner.stop();
         getSharedPreferences("probe", MODE_PRIVATE).edit().putString("ip", ip).apply();
         busy = true;
-        newPin();
-        setStatus("正在连接 " + name + "…", true);
+        setStatus("正在连接 " + name + (remote ? "（远程）" : "") + "…", true);
         executor.execute(() -> {
             try {
                 if (probe == null) throw new IllegalStateException("还没准备好，稍后再试");
                 probe.host = ip;
-                appendLog("=== 一键连接 " + name + " @ " + ip + " ===");
+                appendLog("=== 一键连接 " + name + " @ " + ip
+                        + (remote ? "（远程直连）" : "（局域网）") + " ===");
                 probe.serverInfo();
 
                 boolean paired = false;
-                if (probe.hasStoredServerCert()) {
-                    // 有已存主机证书就认已配对：applist 超时/失败是网络或主机忙问题，
-                    // 绝不误判未配对重走 PIN（真机日志实测的坑）。
-                    setStatus("已配对，正在拉应用列表…", true);
+                if (probe.hasStoredServerCert() && code.equals(probe.credential())) {
+                    // 已配对过：拉列表失败是网络/主机忙问题，绝不误判未配对重走配对码。
+                    setStatus("已配对，正在准备画面…", true);
                     try {
                         probe.appList();
                     } catch (Exception e) {
-                        throw new IllegalStateException("已配对，但拉应用列表失败（多半主机忙或网络问题，稍后重试，不要重新配对）: "
+                        throw new IllegalStateException("已配对，但主机没响应（多半主机忙或网络问题，稍后重试，不要重新配对）: "
                                 + e.getMessage(), e);
                     }
                     paired = true;
-                    appendLog("已配对（本地有主机证书），跳过 PIN");
+                    appendLog("已配对（本地有主机凭据），跳过配对码");
                 } else {
-                    appendLog("本地无主机证书，确定未配对，走 PIN 配对");
+                    appendLog("本地无主机凭据，确定未配对，走配对码");
                 }
 
                 if (!paired) {
-                    runOnUiThread(() -> {
-                        pinView.setText(pin);
-                        pinPanel.setVisibility(View.VISIBLE);
-                    });
-                    setStatus("等待你在电脑星核输入 PIN…", true);
-                    probe.pair(pin);
-                    runOnUiThread(() -> pinPanel.setVisibility(View.GONE));
+                    setStatus("正在用配对码和电脑鉴权…", true);
+                    probe.pair(code);
                     setStatus("配对成功", true);
                     probe.appList();
                 }
 
-                if (probe.apps.isEmpty()) throw new IllegalStateException("电脑上没有可启动的应用");
+                // 有效口令以 Probe 保存的持久口令为准：6 位配对码用过即轮换，
+                // 存旧码会导致串流/文件通道下次鉴权失败。文件/剪贴板/麦克风/
+                // 关机通道与串流共用同一口令。
+                String effectiveCode = probe.credential().isEmpty()
+                        ? code : probe.credential();
+                getSharedPreferences("pair", MODE_PRIVATE).edit()
+                        .putString(ip, effectiveCode).apply();
+                getSharedPreferences("helper", MODE_PRIVATE).edit()
+                        .putString("token", effectiveCode).apply();
+                if (remote) saveRemote(ip, effectiveCode);
+
+                if (probe.apps.isEmpty()) throw new IllegalStateException("电脑主机程序没有可启动的画面");
                 Probe.App target = probe.apps.get(0);
                 for (Probe.App app : probe.apps) {
                     if (app.title != null && app.title.toLowerCase(Locale.US).contains("desktop")) {
@@ -338,11 +498,22 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     Intent intent = new Intent(this, StreamActivity.class);
                     intent.putExtra(StreamActivity.EXTRA_HOST, params.host);
-                    intent.putExtra(StreamActivity.EXTRA_SESSION_URL, params.sessionUrl);
-                    intent.putExtra(StreamActivity.EXTRA_RIKEY_HEX, Probe.hex(params.riKey));
+                    // 自研协议：sessionUrl = miracle://host:port?code=持久口令，
+                    // EXTRA_PAIRING_CODE 同样传持久口令（配对码用过即轮换）
+                    String sessionUrl = params.sessionUrl;
+                    if (sessionUrl == null || sessionUrl.isEmpty()
+                            || (sessionUrl.contains("://")
+                            && !sessionUrl.startsWith("miracle://"))) {
+                        sessionUrl = effectiveCode;
+                    }
+                    intent.putExtra(StreamActivity.EXTRA_SESSION_URL, sessionUrl);
+                    intent.putExtra(StreamActivity.EXTRA_PAIRING_CODE, effectiveCode);
+                    intent.putExtra(StreamActivity.EXTRA_RIKEY_HEX,
+                            params.riKey == null ? "" : Probe.hex(params.riKey));
                     intent.putExtra(StreamActivity.EXTRA_APP_TITLE, appTitle);
                     intent.putExtra(StreamActivity.EXTRA_FPS, chosenFps());
                     intent.putExtra(StreamActivity.EXTRA_BITRATE, chosenBitrateKbps());
+                    intent.putExtra(StreamActivity.EXTRA_REMOTE, remote);
                     startActivity(intent);
                 });
             } catch (Exception e) {
@@ -352,8 +523,7 @@ public class MainActivity extends Activity {
                     appendLog("    原因: " + cause);
                     cause = cause.getCause();
                 }
-                runOnUiThread(() -> pinPanel.setVisibility(View.GONE));
-                setStatus("连接失败，展开「高级」复制日志发我", false);
+                setStatus("连接失败：检查配对码/主机程序/端口，展开「高级」复制日志", false);
             } finally {
                 busy = false;
             }
@@ -397,10 +567,6 @@ public class MainActivity extends Activity {
     private int chosenBitrateKbps() {
         int br = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
         return br == 0 ? 20000 : br; // 自动=给足上限，主机按画面内容自适应
-    }
-
-    private void newPin() {
-        pin = String.format(Locale.US, "%04d", new Random().nextInt(10000));
     }
 
     private void appendLog(String line) {

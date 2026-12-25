@@ -1,6 +1,17 @@
 package com.miracle.stream;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
+import android.net.Uri;
+import android.os.Environment;
+import android.provider.OpenableColumns;
+import android.widget.EditText;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -37,7 +48,12 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.List;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -49,11 +65,22 @@ import java.util.Locale;
  */
 public class StreamActivity extends Activity {
     static final String EXTRA_HOST = "host";
-    static final String EXTRA_SESSION_URL = "sessionUrl";
+    static final String EXTRA_SESSION_URL = "sessionUrl"; // 旧参数保留兼容，新代码用 EXTRA_PAIRING_CODE
+    static final String EXTRA_PAIRING_CODE = "pairingCode"; // 电脑主机程序显示的配对口令，鉴权用
     static final String EXTRA_RIKEY_HEX = "rikeyHex";
     static final String EXTRA_APP_TITLE = "appTitle";
     static final String EXTRA_FPS = "fps";
     static final String EXTRA_BITRATE = "bitrateKbps";
+    static final String EXTRA_REMOTE = "remote"; // true=5G/外网直连，false=局域网
+
+    // 输入模式：菜单三选一。手柄模式锁定——覆盖层吞全部触摸，点按键外绝不切键鼠。
+    static final int MODE_MOUSE = 0;
+    static final int MODE_TOUCH = 1;
+    static final int MODE_GAMEPAD = 2;
+    private static final int REQ_PICK_FILE = 41;
+    private static final int REQ_MIC_PERMISSION = 42;
+    private static final int MIC_SAMPLE_RATE = 16000; // PCM16 单声道，20ms=640字节/帧
+    private static final long MAX_SEND_FILE_BYTES = 32L * 1024 * 1024;
 
     private static final int WIDTH = 2340;
     private static final int HEIGHT = 1080;
@@ -84,7 +111,24 @@ public class StreamActivity extends Activity {
     private volatile boolean outputRunning;
     private Thread outputThread;
 
-    private boolean absoluteTouch; // false=鼠标相对模式，true=绝对触控
+    private int inputMode = MODE_MOUSE;
+    private String host = "";
+    private boolean remote;
+    private GamepadOverlay gamepadOverlay;
+    private final Button[] modeButtons = new Button[3];
+    private Button soundButton;
+    private Button micButton;
+    private Button clipboardButton;
+    private boolean muted;
+    // 电脑主机程序通道（文件/剪贴板/麦克风/关机），接口见 ensureHelper 处注释
+    private HelperClient helper;
+    private String helperToken = "";
+    private boolean clipboardAuto;
+    private String lastSyncedClipboard;
+    private boolean expectingClipboardPull;
+    private volatile boolean micOn;
+    private AudioRecord audioRecord;
+    private Thread micThread;
     // 画面模式：0=完整显示不裁内容（默认） 1=微铺满轻裁 2=铺满全裁（去主机黑边）
     private int displayMode;
     private static final float[] CROP_FACTORS = {1.0f, 1.10f, 1.22f};
@@ -134,8 +178,13 @@ public class StreamActivity extends Activity {
             getWindow().setAttributes(lp);
         }
 
-        String host = getIntent().getStringExtra(EXTRA_HOST);
-        String sessionUrl = getIntent().getStringExtra(EXTRA_SESSION_URL);
+        host = getIntent().getStringExtra(EXTRA_HOST);
+        if (host == null) host = "";
+        remote = getIntent().getBooleanExtra(EXTRA_REMOTE, false);
+        String sessionUrl = getIntent().getStringExtra(EXTRA_PAIRING_CODE);
+        if (sessionUrl == null || sessionUrl.isEmpty()) {
+            sessionUrl = getIntent().getStringExtra(EXTRA_SESSION_URL);
+        }
         String riKeyHex = getIntent().getStringExtra(EXTRA_RIKEY_HEX);
         appTitle = getIntent().getStringExtra(EXTRA_APP_TITLE);
         if (appTitle == null) appTitle = "";
@@ -144,6 +193,11 @@ public class StreamActivity extends Activity {
         if (displayMode < 0 || displayMode > 2) displayMode = 0;
         mouseSpeedIdx = prefs.getInt("mouseSpeedIdx", 1);
         if (mouseSpeedIdx < 0 || mouseSpeedIdx > 2) mouseSpeedIdx = 1;
+        inputMode = prefs.getInt("inputMode", MODE_MOUSE);
+        if (inputMode < MODE_MOUSE || inputMode > MODE_GAMEPAD) inputMode = MODE_MOUSE;
+        muted = prefs.getBoolean("muted", false);
+        clipboardAuto = getSharedPreferences("helper", MODE_PRIVATE)
+                .getBoolean("clipboardAuto", false);
 
         FrameLayout root = new FrameLayout(this);
         rootLayout = root;
@@ -203,6 +257,27 @@ public class StreamActivity extends Activity {
             }
         });
 
+        // 虚拟手柄覆盖层：手柄模式时铺满并吞全部触摸（锁定），菜单/悬浮按钮在其上层
+        gamepadOverlay = new GamepadOverlay(this);
+        gamepadOverlay.setListener(new GamepadOverlay.Listener() {
+            @Override
+            public void onState(int buttons, float lx, float ly,
+                                float rx, float ry, float lt, float rt) {
+                if (session != null) {
+                    session.gamepadState(buttons, lx, ly, rx, ry, lt, rt);
+                }
+            }
+
+            @Override
+            public void onEditDone() {
+                Toast.makeText(StreamActivity.this, "键位已保存", Toast.LENGTH_SHORT).show();
+                appendLog("虚拟手柄键位已保存");
+                setMenuVisible(true);
+            }
+        });
+        root.addView(gamepadOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
         // 菜单面板：默认隐藏（出画面后自动收起），悬浮按钮/点屏幕上边缘呼出，4 秒无操作自动隐藏
         menuPanel = new LinearLayout(this);
         menuPanel.setOrientation(LinearLayout.VERTICAL);
@@ -222,12 +297,27 @@ public class StreamActivity extends Activity {
         menuPanel.addView(statusRow);
 
         LinearLayout row1 = menuRow();
-        row1.addView(overlayButton("鼠标", v -> {
-            absoluteTouch = !absoluteTouch;
-            ((Button) v).setText(absoluteTouch ? "触控" : "鼠标");
-            appendLog("输入模式=" + (absoluteTouch ? "绝对触控（点哪到哪）" : "鼠标相对（滑动移光标，轻点左键，长按右键，双指滚动）"));
-            pokeMenu();
+        modeButtons[MODE_MOUSE] = overlayButton("鼠标", v -> { setInputMode(MODE_MOUSE); pokeMenu(); });
+        modeButtons[MODE_TOUCH] = overlayButton("触控", v -> { setInputMode(MODE_TOUCH); pokeMenu(); });
+        modeButtons[MODE_GAMEPAD] = overlayButton("手柄", v -> { setInputMode(MODE_GAMEPAD); pokeMenu(); });
+        row1.addView(modeButtons[MODE_MOUSE]);
+        row1.addView(modeButtons[MODE_TOUCH]);
+        row1.addView(modeButtons[MODE_GAMEPAD]);
+        row1.addView(overlayButton("编辑键位", v -> {
+            setInputMode(MODE_GAMEPAD);
+            gamepadOverlay.setEditMode(true);
+            setMenuVisible(false);
+            floatButton.setVisibility(View.GONE); // 别挡编辑模式右上「完成」
+            Toast.makeText(this, "拖动按键改位置，点右上「完成」保存", Toast.LENGTH_LONG).show();
         }));
+        row1.addView(overlayButton("键盘", v -> {
+            setMenuVisible(false);
+            setKeyboardOpen(!keyboardOpen);
+        }));
+        equalizeRow(row1);
+        menuPanel.addView(row1);
+
+        LinearLayout row2 = menuRow();
         displayButton = overlayButton("画面:" + DISPLAY_LABELS[displayMode], v -> {
             displayMode = (displayMode + 1) % 3;
             getSharedPreferences("stream", MODE_PRIVATE).edit()
@@ -238,21 +328,11 @@ public class StreamActivity extends Activity {
                     + (displayMode == 0 ? "（完整显示，不裁内容）" : "（裁切倍率 " + CROP_FACTORS[displayMode] + "）"));
             pokeMenu();
         });
-        row1.addView(displayButton);
-        row1.addView(overlayButton("键盘", v -> {
-            setMenuVisible(false);
-            setKeyboardOpen(!keyboardOpen);
-        }));
-        row1.addView(overlayButton("日志", v -> {
-            boolean show = logPanel.getVisibility() != View.VISIBLE;
-            logPanel.setVisibility(show ? View.VISIBLE : View.GONE);
-            pokeMenu();
-        }));
-        row1.addView(overlayButton("退出", v -> stopAndFinish(true)));
-        equalizeRow(row1);
-        menuPanel.addView(row1);
-
-        LinearLayout row2 = menuRow();
+        row2.addView(displayButton);
+        soundButton = overlayButton("", v -> { toggleMuted(); pokeMenu(); });
+        row2.addView(soundButton);
+        micButton = overlayButton("", v -> { toggleMic(); pokeMenu(); });
+        row2.addView(micButton);
         mouseSpeedButton = overlayButton("鼠标速度:" + MOUSE_SPEED_LABELS[mouseSpeedIdx], v -> {
             mouseSpeedIdx = (mouseSpeedIdx + 1) % 3;
             getSharedPreferences("stream", MODE_PRIVATE).edit()
@@ -262,6 +342,10 @@ public class StreamActivity extends Activity {
             pokeMenu();
         });
         row2.addView(mouseSpeedButton);
+        equalizeRow(row2);
+        menuPanel.addView(row2);
+
+        LinearLayout row3 = menuRow();
         fpsButton = overlayButton(fpsLabel(), v -> {
             int[] opts = {30, 60, 90, 144};
             int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
@@ -273,7 +357,7 @@ public class StreamActivity extends Activity {
             appendLog("帧率设置=" + next + "（重连生效，协议协商时定）");
             pokeMenu();
         });
-        row2.addView(fpsButton);
+        row3.addView(fpsButton);
         bitrateButton = overlayButton(bitrateLabel(), v -> {
             int[] opts = {0, 8000, 14000, 30000};
             int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
@@ -285,18 +369,25 @@ public class StreamActivity extends Activity {
             appendLog("画质/带宽设置=" + bitrateLabel() + "（重连生效，协议协商时定）");
             pokeMenu();
         });
-        row2.addView(bitrateButton);
-        equalizeRow(row2);
-        menuPanel.addView(row2);
-
-        // 后续批次功能：预留入口置灰，不假装可用
-        LinearLayout row3 = menuRow();
-        row3.addView(disabledButton("文件互传·即将推出"));
-        row3.addView(disabledButton("5G直连·即将推出"));
-        row3.addView(disabledButton("远程关机·即将推出"));
-        row3.addView(disabledButton("手柄锁定·即将推出"));
+        row3.addView(bitrateButton);
+        row3.addView(overlayButton("文件互传", v -> { setMenuVisible(false); showFileDialog(); }));
+        clipboardButton = overlayButton("", v -> { setMenuVisible(false); showClipboardDialog(); });
+        row3.addView(clipboardButton);
         equalizeRow(row3);
         menuPanel.addView(row3);
+
+        LinearLayout row4 = menuRow();
+        row4.addView(overlayButton("配对口令", v -> { setMenuVisible(false); showTokenDialog(); }));
+        row4.addView(overlayButton("远程关机", v -> { setMenuVisible(false); confirmPower("shutdown", "关机"); }));
+        row4.addView(overlayButton("远程重启", v -> { setMenuVisible(false); confirmPower("restart", "重启"); }));
+        row4.addView(overlayButton("日志", v -> {
+            boolean show = logPanel.getVisibility() != View.VISIBLE;
+            logPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+            pokeMenu();
+        }));
+        row4.addView(overlayButton("退出", v -> stopAndFinish(true)));
+        equalizeRow(row4);
+        menuPanel.addView(row4);
 
         ScrollView menuScroll = new ScrollView(this);
         menuScroll.addView(menuPanel);
@@ -388,20 +479,31 @@ public class StreamActivity extends Activity {
 
         setContentView(root);
         hideSystemBars();
+        setInputMode(inputMode);
+        refreshMenuLabels();
+        if (remote) appendLog("远程直连主机 " + host + "（5G/外网）");
+        if (clipboardAuto) startClipboardPoll();
         pokeMenu(); // 菜单先显示，4 秒无操作自动隐藏
         surfaceView.setOnTouchListener(this::onStreamTouch);
 
-        if (host == null || sessionUrl == null || riKeyHex == null) {
+        // 配对口令：EXTRA_PAIRING_CODE 优先，旧 sessionUrl/已存口令兜底；没有口令鉴权必被拒
+        String effectiveSessionUrl = sessionUrl;
+        if (effectiveSessionUrl == null || effectiveSessionUrl.isEmpty()) {
+            effectiveSessionUrl = getSharedPreferences("helper", MODE_PRIVATE)
+                    .getString("token", "");
+        }
+        if (host.isEmpty() || effectiveSessionUrl.isEmpty()) {
             sessionStatus = "参数缺失，无法串流";
-            appendLog("启动参数缺失 host=" + host + " sessionUrl=" + sessionUrl);
+            appendLog("启动参数缺失 host=" + host + " 配对口令为空");
             return;
         }
 
-        byte[] riKey = Probe.unhex(riKeyHex);
+        // riKeyHex 旧参数已不用（自研协议无 riKey），保留读取免旧调用方崩
         int fps = getIntent().getIntExtra(EXTRA_FPS, 60);
         int bitrate = getIntent().getIntExtra(EXTRA_BITRATE, 14000);
         appendLog("串流设置 请求画面=" + WIDTH + "x" + HEIGHT + "x" + fps + " 码率=" + bitrate + "Kbps");
-        session = new StreamSession(getFilesDir(), host, sessionUrl, riKey, this::appendLog,
+        // A路定版新构造：host / pairingCode / width / height（2340x1080 铺满不变形）
+        session = new StreamSession(host, effectiveSessionUrl, WIDTH, HEIGHT, this::appendLog,
                 new StreamSession.Callback() {
                     @Override
                     public void onStatus(String status) {
@@ -429,6 +531,7 @@ public class StreamActivity extends Activity {
                     }
                 }, fps, bitrate);
 
+        session.setMuted(muted);
         sessionStarted = true;
         lastStatsMs = System.currentTimeMillis();
         handler.postDelayed(statsRunnable, 500);
@@ -465,6 +568,7 @@ public class StreamActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        cleanupExtras();
         handler.removeCallbacks(statsRunnable);
         handler.removeCallbacks(hideMenuRunnable);
         if (session != null) session.stop(true);
@@ -476,6 +580,12 @@ public class StreamActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (gamepadOverlay != null && gamepadOverlay.isEditMode()) {
+            gamepadOverlay.setEditMode(false);
+            setMenuVisible(true);
+            Toast.makeText(this, "键位已保存", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (keyboardOpen) {
             setKeyboardOpen(false);
             return;
@@ -490,6 +600,7 @@ public class StreamActivity extends Activity {
     private void stopAndFinish(boolean cancelSession) {
         if (finishingSession) return;
         finishingSession = true;
+        cleanupExtras();
         appendLog("退出串流 cancel=" + cancelSession
                 + " 渲染帧=" + renderedFrames + " 喂帧=" + fedFrames
                 + " 无缓冲丢=" + droppedNoBuffer + " 解码前丢=" + droppedPreCodec);
@@ -700,6 +811,8 @@ public class StreamActivity extends Activity {
     private float pendingDx, pendingDy;
 
     private boolean onStreamTouch(View view, MotionEvent e) {
+        // 手柄模式锁定：覆盖层已吞触摸，这里再兜底，绝不触发鼠标/切模式
+        if (inputMode == MODE_GAMEPAD) return true;
         if (session == null) return true;
         int action = e.getActionMasked();
         float x = e.getX(), y = e.getY();
@@ -713,7 +826,7 @@ public class StreamActivity extends Activity {
                 downX = lastX = x; downY = lastY = y;
                 downMs = System.currentTimeMillis();
                 movedFar = false; twoFinger = false;
-                if (absoluteTouch) {
+                if (inputMode == MODE_TOUCH) {
                     sendAbs(x, y);
                     session.mouseButton(true, 1); leftDown = true;
                 }
@@ -731,7 +844,7 @@ public class StreamActivity extends Activity {
                     break;
                 }
                 if (Math.abs(x - downX) + Math.abs(y - downY) > 24) movedFar = true;
-                if (absoluteTouch) {
+                if (inputMode == MODE_TOUCH) {
                     sendAbs(x, y);
                 } else {
                     float speed = MOUSE_SPEEDS[mouseSpeedIdx];
@@ -757,7 +870,7 @@ public class StreamActivity extends Activity {
                 if (leftDown) { session.mouseButton(false, 1); leftDown = false; }
                 long held = System.currentTimeMillis() - downMs;
                 if (!twoFinger && !movedFar && action == MotionEvent.ACTION_UP) {
-                    if (absoluteTouch) {
+                    if (inputMode == MODE_TOUCH) {
                         if (held >= 500) click(3); // 绝对模式长按=右键（左键已在按下时发出，补右键）
                     } else if (held >= 500) {
                         click(3); // 长按右键
@@ -834,6 +947,448 @@ public class StreamActivity extends Activity {
     }
 
 
+    // ---------- 输入模式 / 声音 ----------
+
+    private void setInputMode(int mode) {
+        if (gamepadOverlay != null && inputMode == MODE_GAMEPAD && mode != MODE_GAMEPAD) {
+            gamepadOverlay.setEditMode(false);
+            gamepadOverlay.resetState(); // 先发中立帧再切走，防主机端粘键
+        }
+        inputMode = mode;
+        getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("inputMode", mode).apply();
+        if (gamepadOverlay != null) {
+            gamepadOverlay.setVisibility(mode == MODE_GAMEPAD ? View.VISIBLE : View.GONE);
+        }
+        for (int i = 0; i < modeButtons.length; i++) {
+            if (modeButtons[i] != null) {
+                modeButtons[i].setBackgroundColor(i == mode
+                        ? Color.argb(220, 22, 140, 70) : Color.argb(90, 60, 70, 62));
+            }
+        }
+        appendLog("输入模式=" + (mode == MODE_GAMEPAD
+                ? "虚拟手柄（已锁定，点按键外不切键鼠；☰呼出菜单切换）"
+                : mode == MODE_TOUCH ? "绝对触控（点哪到哪）"
+                : "鼠标相对（滑动移光标，轻点左键，长按右键，双指滚动）"));
+    }
+
+    private void toggleMuted() {
+        muted = !muted;
+        getSharedPreferences("stream", MODE_PRIVATE).edit().putBoolean("muted", muted).apply();
+        if (session != null) session.setMuted(muted);
+        refreshMenuLabels();
+        appendLog("声音=" + (muted ? "静音" : "开"));
+    }
+
+    private void refreshMenuLabels() {
+        if (soundButton != null) soundButton.setText(muted ? "声音:关" : "声音:开");
+        if (micButton != null) micButton.setText(micOn ? "麦克风:开" : "麦克风:关");
+        if (clipboardButton != null) {
+            clipboardButton.setText(clipboardAuto ? "剪贴板:自动" : "剪贴板");
+        }
+    }
+
+    // ---------- 电脑主机程序通道（HelperClient） ----------
+    // HelperClient 界面适配接口（已与 HelperClient 实现对齐）：
+    //   new HelperClient(String host, String token, Probe.Logger logger, Callback cb)
+    //   token = 电脑主机程序显示的配对码/口令（与 MainActivity 配对共用一份，存 prefs helper/token）
+    //   void sendFile(String fileName, byte[] data)
+    //   void listFiles()                       -> cb.onFileList(List<String> 电脑端文件名)
+    //   void downloadFile(String name, File destFile)
+    //   void getClipboard()                    -> cb.onClipboardText(String)
+    //   void setClipboard(String text)
+    //   void micStart(int sampleRate) / micSendPcm(byte[] pcm16le, int length) / micStop()
+    //   void power(String action)              // "shutdown" / "restart"
+    //   void ping()
+    //   Callback: onResult(String action, boolean ok, String message)
+    //             onFileList(List<String> files) / onClipboardText(String text)
+    //   约定：方法内部自开线程异步执行、不阻塞 UI；回调可在任意线程（本文件自行切 UI 线程）。
+    //   传输走自研协议控制通道 TCP 47990（与 Protocol.TCP_CONTROL_PORT 一致）。
+    private final HelperClient.Callback helperCallback = new HelperClient.Callback() {
+        @Override
+        public void onResult(String action, boolean ok, String message) {
+            appendLog("主机通道 " + action + (ok ? " 成功 " : " 失败 ") + message);
+            runOnUiThread(() -> Toast.makeText(StreamActivity.this,
+                    (ok ? "" : "失败：") + message, Toast.LENGTH_SHORT).show());
+        }
+
+        @Override
+        public void onFileList(List<String> files) {
+            runOnUiThread(() -> showRemoteFileList(files));
+        }
+
+        @Override
+        public void onClipboardText(String text) {
+            if (text == null) return;
+            runOnUiThread(() -> {
+                if (!text.equals(lastSyncedClipboard)) {
+                    lastSyncedClipboard = text;
+                    ClipboardManager cm = (ClipboardManager)
+                            getSystemService(Context.CLIPBOARD_SERVICE);
+                    cm.setPrimaryClip(ClipData.newPlainText("miracle-clip", text));
+                    appendLog("剪贴板已从电脑同步到手机（" + text.length() + " 字）");
+                }
+                if (expectingClipboardPull) {
+                    expectingClipboardPull = false;
+                    Toast.makeText(StreamActivity.this,
+                            "已拉取电脑剪贴板", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+    };
+
+    /** 拿到可用 HelperClient；没填口令时弹设置框并返回 false。 */
+    private boolean ensureHelper() {
+        String token = getSharedPreferences("helper", MODE_PRIVATE)
+                .getString("token", "").trim();
+        if (token.isEmpty()) {
+            Toast.makeText(this, "先填电脑主机程序显示的配对码/口令", Toast.LENGTH_LONG).show();
+            showTokenDialog();
+            return false;
+        }
+        if (helper == null || !token.equals(helperToken)) {
+            helperToken = token;
+            helper = new HelperClient(host, token, this::appendLog, helperCallback);
+            appendLog("主机通道已创建 host=" + host);
+        }
+        return true;
+    }
+
+    private void showTokenDialog() {
+        EditText input = new EditText(this);
+        input.setHint("电脑主机程序上显示的配对码/口令");
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setText(getSharedPreferences("helper", MODE_PRIVATE).getString("token", ""));
+        new AlertDialog.Builder(this)
+                .setTitle("配对口令")
+                .setMessage("和电脑端主机程序里显示的配对码/口令填一样，文件互传、剪贴板、"
+                        + "麦克风、远程关机都走它鉴权。")
+                .setView(input)
+                .setPositiveButton("保存并测试连接", (d, w) -> {
+                    String token = input.getText().toString().trim();
+                    getSharedPreferences("helper", MODE_PRIVATE).edit()
+                            .putString("token", token).apply();
+                    helper = null;
+                    if (ensureHelper()) {
+                        helper.ping();
+                        Toast.makeText(this, "口令已保存，正在测试连接…",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // ---------- 文件互传 ----------
+
+    private void showFileDialog() {
+        if (!ensureHelper()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("文件互传")
+                .setItems(new String[]{"发送文件到电脑", "从电脑接收文件"}, (d, which) -> {
+                    if (which == 0) {
+                        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("*/*");
+                        startActivityForResult(intent, REQ_PICK_FILE);
+                    } else {
+                        Toast.makeText(this, "正在拉电脑文件列表…", Toast.LENGTH_SHORT).show();
+                        helper.listFiles();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showRemoteFileList(List<String> files) {
+        if (files == null || files.isEmpty()) {
+            Toast.makeText(this, "电脑端没有可接收的文件", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String[] names = files.toArray(new String[0]);
+        new AlertDialog.Builder(this)
+                .setTitle("点文件接收到手机")
+                .setItems(names, (d, which) -> {
+                    if (!ensureHelper()) return;
+                    String name = names[which];
+                    File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir == null) dir = getFilesDir();
+                    // 防路径穿越：只取文件名部分
+                    String safe = new File(name).getName();
+                    File dest = new File(dir, safe);
+                    Toast.makeText(this, "正在接收 " + safe + "…", Toast.LENGTH_SHORT).show();
+                    appendLog("接收文件 " + safe + " -> " + dest.getAbsolutePath());
+                    helper.downloadFile(name, dest);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PICK_FILE || resultCode != RESULT_OK
+                || data == null || data.getData() == null) return;
+        if (!ensureHelper()) return;
+        Uri uri = data.getData();
+        Thread t = new Thread(() -> {
+            try {
+                String name = queryDisplayName(uri);
+                byte[] bytes = readAllBytes(uri);
+                appendLog("发送文件 " + name + "（" + bytes.length + " 字节）到电脑");
+                runOnUiThread(() -> Toast.makeText(this,
+                        "正在发送 " + name + "…", Toast.LENGTH_SHORT).show());
+                helper.sendFile(name, bytes);
+            } catch (Exception e) {
+                appendLog("发送文件失败: " + e.getMessage());
+                runOnUiThread(() -> Toast.makeText(this,
+                        "发送失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }, "file-send");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private String queryDisplayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0 && c.getString(idx) != null) return c.getString(idx);
+            }
+        } catch (Exception ignored) {
+        }
+        return "miracle-file-" + System.currentTimeMillis();
+    }
+
+    private byte[] readAllBytes(Uri uri) throws Exception {
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            if (in == null) throw new IllegalStateException("打不开这个文件");
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                if (out.size() > MAX_SEND_FILE_BYTES) {
+                    throw new IllegalStateException("文件超过 32MB，暂不支持发送");
+                }
+            }
+            return out.toByteArray();
+        }
+    }
+
+    // ---------- 剪贴板同步 ----------
+
+    private final Runnable clipboardPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!clipboardAuto || finishingSession) return;
+            if (ensureHelperQuiet()) {
+                String local = readLocalClipboard();
+                if (local != null && !local.equals(lastSyncedClipboard)) {
+                    lastSyncedClipboard = local;
+                    helper.setClipboard(local);
+                    appendLog("剪贴板已从手机同步到电脑（" + local.length() + " 字）");
+                }
+                helper.getClipboard();
+            }
+            handler.postDelayed(this, 2500);
+        }
+    };
+
+    /** 轮询用：没口令不弹窗打扰。 */
+    private boolean ensureHelperQuiet() {
+        String token = getSharedPreferences("helper", MODE_PRIVATE)
+                .getString("token", "").trim();
+        if (token.isEmpty()) return false;
+        return ensureHelper();
+    }
+
+    private void startClipboardPoll() {
+        handler.removeCallbacks(clipboardPollRunnable);
+        handler.postDelayed(clipboardPollRunnable, 800);
+    }
+
+    private String readLocalClipboard() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm.hasPrimaryClip() && cm.getPrimaryClip() != null
+                    && cm.getPrimaryClip().getItemCount() > 0) {
+                CharSequence text = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+                return text == null ? null : text.toString();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private void showClipboardDialog() {
+        String[] items = {
+                "自动同步：" + (clipboardAuto ? "开（点此关闭）" : "关（点此开启）"),
+                "手机剪贴板发到电脑",
+                "电脑剪贴板拉到手机"};
+        new AlertDialog.Builder(this)
+                .setTitle("剪贴板同步")
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        clipboardAuto = !clipboardAuto;
+                        getSharedPreferences("helper", MODE_PRIVATE).edit()
+                                .putBoolean("clipboardAuto", clipboardAuto).apply();
+                        refreshMenuLabels();
+                        if (clipboardAuto) {
+                            if (ensureHelper()) {
+                                startClipboardPoll();
+                                Toast.makeText(this, "剪贴板自动同步已开",
+                                        Toast.LENGTH_SHORT).show();
+                            } else {
+                                clipboardAuto = false;
+                                refreshMenuLabels();
+                            }
+                        } else {
+                            handler.removeCallbacks(clipboardPollRunnable);
+                            Toast.makeText(this, "剪贴板自动同步已关",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    } else if (which == 1) {
+                        if (!ensureHelper()) return;
+                        String local = readLocalClipboard();
+                        if (local == null || local.isEmpty()) {
+                            Toast.makeText(this, "手机剪贴板是空的", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        lastSyncedClipboard = local;
+                        helper.setClipboard(local);
+                        Toast.makeText(this, "已发送到电脑", Toast.LENGTH_SHORT).show();
+                    } else {
+                        if (!ensureHelper()) return;
+                        expectingClipboardPull = true;
+                        helper.getClipboard();
+                        Toast.makeText(this, "正在拉取…", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // ---------- 麦克风上行 ----------
+
+    private void toggleMic() {
+        if (micOn) {
+            stopMic();
+            Toast.makeText(this, "麦克风已关", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},
+                    REQ_MIC_PERMISSION);
+            return;
+        }
+        startMic();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_MIC_PERMISSION) {
+            if (grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startMic();
+            } else {
+                Toast.makeText(this, "没给录音权限，麦克风开不了", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void startMic() {
+        if (micOn) return;
+        if (!ensureHelper()) return;
+        int minBuf = AudioRecord.getMinBufferSize(MIC_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int bufSize = Math.max(minBuf, 640 * 4);
+        try {
+            audioRecord = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    MIC_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, bufSize);
+        } catch (SecurityException e) {
+            Toast.makeText(this, "录音权限被拒", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
+            Toast.makeText(this, "麦克风初始化失败", Toast.LENGTH_LONG).show();
+            audioRecord.release();
+            audioRecord = null;
+            return;
+        }
+        helper.micStart(MIC_SAMPLE_RATE);
+        audioRecord.startRecording();
+        micOn = true;
+        refreshMenuLabels();
+        appendLog("麦克风已开 " + MIC_SAMPLE_RATE + "Hz PCM 上行（建议戴耳机防回声）");
+        Toast.makeText(this, "麦克风已开，建议戴耳机", Toast.LENGTH_SHORT).show();
+        micThread = new Thread(() -> {
+            byte[] buf = new byte[640]; // 20ms
+            while (micOn && audioRecord != null) {
+                int n = audioRecord.read(buf, 0, buf.length);
+                if (n > 0 && helper != null) {
+                    helper.micSendPcm(Arrays.copyOf(buf, n), n);
+                } else if (n < 0) {
+                    appendLog("麦克风读取异常 code=" + n);
+                    break;
+                }
+            }
+        }, "mic-uplink");
+        micThread.setDaemon(true);
+        micThread.start();
+    }
+
+    private void stopMic() {
+        if (!micOn && audioRecord == null) return;
+        micOn = false;
+        if (audioRecord != null) {
+            try {
+                audioRecord.stop();
+            } catch (Exception ignored) {
+            }
+            audioRecord.release();
+            audioRecord = null;
+        }
+        if (helper != null) helper.micStop();
+        refreshMenuLabels();
+        appendLog("麦克风已关");
+    }
+
+    // ---------- 远程关机/重启（二次确认） ----------
+
+    private void confirmPower(String action, String label) {
+        if (!ensureHelper()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("远程" + label)
+                .setMessage("确定要让电脑" + label + "吗？串流会立刻断开。")
+                .setPositiveButton("继续", (d, w) -> new AlertDialog.Builder(this)
+                        .setTitle("再次确认")
+                        .setMessage("电脑将立即" + label + "，没保存的东西会丢。真的" + label + "？")
+                        .setPositiveButton("确认" + label, (d2, w2) -> {
+                            helper.power(action);
+                            appendLog("已发送远程" + label + "指令 action=" + action);
+                            Toast.makeText(this, "已发送" + label + "指令",
+                                    Toast.LENGTH_LONG).show();
+                        })
+                        .setNegativeButton("取消", null)
+                        .show())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 退出/切后台统一清理：麦克风、剪贴板轮询、手柄中立帧。幂等。 */
+    private void cleanupExtras() {
+        stopMic();
+        handler.removeCallbacks(clipboardPollRunnable);
+        if (gamepadOverlay != null && inputMode == MODE_GAMEPAD) {
+            gamepadOverlay.resetState();
+        }
+    }
+
     // ---------- 菜单显隐 / 键盘 ----------
 
     private LinearLayout menuRow() {
@@ -853,14 +1408,6 @@ public class StreamActivity extends Activity {
             if (i > 0) lp.leftMargin = dp(8);
             child.setLayoutParams(lp);
         }
-    }
-
-    private Button disabledButton(String text) {
-        Button b = overlayButton(text, null);
-        b.setEnabled(false);
-        b.setTextColor(Color.argb(120, 170, 178, 190));
-        b.setBackgroundColor(Color.argb(70, 60, 66, 76));
-        return b;
     }
 
     private void setMenuVisible(boolean visible) {

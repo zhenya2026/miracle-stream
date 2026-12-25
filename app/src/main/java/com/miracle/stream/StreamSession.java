@@ -1,17 +1,28 @@
 package com.miracle.stream;
 
+import org.json.JSONObject;
+
 import java.io.File;
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
-import java.net.InetAddress;
-import java.net.SocketTimeoutException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 
 /**
- * 一次串流会话的编排（阶段1）：RTSP 协商 → 备好视频/音频 socket → PLAY →
- * 视频 ping + 音频 ping + 控制通道。退出时停全部线程/socket 并调 cancel。
+ * 一次串流会话的编排（自研协议，见 {@link Protocol}）：
+ * TCP 控制连接（配对口令 HMAC 鉴权 → start_stream 协商分辨率/帧率/码率）+
+ * UDP 视频（{@link VideoReceiver}）+ UDP 音频（{@link AudioReceiver}）+
+ * 键鼠/键盘/文字/手柄输入（TCP JSON，鼠标相对移动与手柄限频合并）。
  *
- * 预留接口：音频 Opus 解码与输入注入（键鼠/手柄）后续阶段接入，
- * 本批音频只 ping 保活 + 计数排空，输入只留 ControlChannel.sendControlMessage 入口。
+ * 与电脑小助手合并：同一 TCP 端口、同一鉴权、同一 NDJSON 分帧。小命令
+ * （剪贴板/关机等）可经 {@link #sendControlMessage} 走本连接，电脑回的消息
+ * 经 {@link ControlListener} 转交；文件/麦克风按小助手约定另开独立连接，
+ * 不堵输入通道。
+ *
+ * UI 回调接口与旧版一致。构造参数兼容旧调用：sessionUrl 可传配对口令本身，
+ * 或 miracle://host:port?code=口令；riKey 已不用（保留参数免改调用方）。
+ * 新代码建议用带 pairingCode/width/height 的构造。
  */
 final class StreamSession {
     interface Callback {
@@ -24,236 +35,561 @@ final class StreamSession {
         void onTerminated(String message);
     }
 
-    private final File filesDir;
+    /** 电脑经控制连接发来的、非串流核心消息（剪贴板/ok/error 等）转交处。 */
+    interface ControlListener {
+        void onControlMessage(JSONObject msg);
+    }
+
+    private static final long MOUSE_FLUSH_MS = 16;   // 相对移动合并 ≈60Hz
+    private static final long GAMEPAD_FLUSH_MS = 20; // 手柄合并 50Hz
+    private static final long GAMEPAD_KEEPALIVE_MS = 1000;
+    private static final long PING_INTERVAL_MS = 5000;
+
     private final String host;
-    private final String sessionUrl;
-    private final byte[] riKey;
+    private final int controlPort;
+    private final String pairingCode;
     private final Probe.Logger logger;
     private final Callback callback;
+    private final int width;
+    private final int height;
     private final int fps;
     private final int bitrateKbps;
 
     private VideoReceiver video;
-    private ControlChannel control;
-    private DatagramSocket audioSocket;
-    private Thread audioThread;
-    private volatile boolean running;
-    private volatile boolean audioPinging;
-    private volatile boolean stopped;
-    private volatile long audioPackets;
-    private long lastIdrRequestMs;
+    private AudioReceiver audio;
+    private Socket controlSocket;
+    private OutputStream controlOut;
+    private final BlockingQueue<byte[]> outQueue = new LinkedBlockingQueue<>();
+    private static final byte[] POISON = new byte[0];
+    private Thread writerThread;
+    private Thread readerThread;
+    private Thread tickThread;
 
+    private volatile boolean running;
+    private volatile boolean stopped;
+    private volatile boolean controlConnected;
+    private volatile int sessionId;
+    private volatile ControlListener controlListener;
+    private long lastIdrRequestMs;
+    private long lastPingMs;
+
+    // 鼠标相对移动合并
+    private int pendingDx;
+    private int pendingDy;
+    private long lastMouseFlushMs;
+
+    // 手柄状态合并/去重（量化后的整型状态）
+    private boolean gamepadDirty;
+    private boolean gamepadEverSent;
+    private int gpButtons;
+    private int gpLx;
+    private int gpLy;
+    private int gpRx;
+    private int gpRy;
+    private int gpLt;
+    private int gpRt;
+    private long lastGamepadFlushMs;
+    private long lastGamepadSentMs;
+    private String lastGamepadJson;
+
+    /** 兼容旧调用方的构造：sessionUrl 传口令或 miracle://…?code=口令。 */
     StreamSession(File filesDir, String host, String sessionUrl, byte[] riKey,
                   Probe.Logger logger, Callback callback, int fps, int bitrateKbps) {
-        this.fps = fps;
-        this.bitrateKbps = bitrateKbps;
-        this.filesDir = filesDir;
-        this.host = host;
-        this.sessionUrl = sessionUrl;
-        this.riKey = riKey;
+        this(host, parseCode(sessionUrl), Protocol.DEFAULT_WIDTH,
+                Protocol.DEFAULT_HEIGHT, logger, callback, fps, bitrateKbps);
+    }
+
+    StreamSession(String host, String pairingCode, int width, int height,
+                  Probe.Logger logger, Callback callback, int fps, int bitrateKbps) {
+        // host 可带端口 host:port（公网直连改端口时用），默认协议端口
+        String h = host == null ? "" : host.trim();
+        int port = Protocol.TCP_CONTROL_PORT;
+        int colon = h.lastIndexOf(':');
+        if (colon > 0 && h.indexOf(':') == colon) {
+            try {
+                port = Integer.parseInt(h.substring(colon + 1));
+                h = h.substring(0, colon);
+            } catch (NumberFormatException ignored) {
+                // 不是端口，当完整主机名用
+            }
+        }
+        this.host = h;
+        this.controlPort = port;
+        this.pairingCode = pairingCode == null ? "" : pairingCode.trim();
+        this.width = width > 0 ? width : Protocol.DEFAULT_WIDTH;
+        this.height = height > 0 ? height : Protocol.DEFAULT_HEIGHT;
         this.logger = logger;
         this.callback = callback;
+        this.fps = fps;
+        this.bitrateKbps = bitrateKbps;
     }
 
-    /** 在后台线程调用：协商 + 启动全部通道。失败抛异常，调用方负责 stop 清理。 */
+    private static String parseCode(String sessionUrl) {
+        if (sessionUrl == null) return "";
+        String s = sessionUrl.trim();
+        int idx = s.indexOf("code=");
+        if (idx >= 0) {
+            String rest = s.substring(idx + 5);
+            int amp = rest.indexOf('&');
+            return amp >= 0 ? rest.substring(0, amp) : rest;
+        }
+        // 纯口令（无 scheme）直接用；旧 rtspenc:// 等地址不含口令，返回空
+        return s.contains("://") ? "" : s;
+    }
+
+    void setControlListener(ControlListener listener) {
+        this.controlListener = listener;
+    }
+
+    /**
+     * 在后台线程调用：绑 UDP 收包 → TCP 连接鉴权 → start_stream 协商 →
+     * 开 ping 收媒体 → 起读写/节拍线程。失败抛异常，调用方负责 stop 清理。
+     */
     void start() throws Exception {
         running = true;
-        callback.onStatus("正在和电脑协商…");
-        Rtsp rtsp = new Rtsp(sessionUrl, host, riKey, logger, fps, bitrateKbps);
-        Rtsp.Result result = rtsp.handshake();
-        if (stopped) throw new IllegalStateException("用户已退出，取消串流");
-        callback.onStatus("协商完成，正在打开画面通道…");
+        callback.onStatus("正在连接电脑…");
 
-        boolean videoEncrypted = (result.encryptionEnabled & Rtsp.ENC_VIDEO) != 0;
-        boolean controlEncrypted = (result.encryptionEnabled & Rtsp.ENC_CONTROL_V2) != 0;
+        video = new VideoReceiver(host, Protocol.UDP_VIDEO_PORT, logger,
+                new VideoReceiver.Callback() {
+                    @Override
+                    public void onFrame(byte[] annexB, long frameIndex,
+                                        boolean containsIdr) {
+                        callback.onFrame(annexB, frameIndex, containsIdr);
+                    }
 
-        video = new VideoReceiver(host, result.videoPort, result.videoPingPayload, riKey,
-                videoEncrypted, logger, new VideoReceiver.Callback() {
-            @Override
-            public void onFrame(byte[] annexB, long frameIndex, boolean containsIdr) {
-                callback.onFrame(annexB, frameIndex, containsIdr);
-            }
-
-            @Override
-            public void onLoss() {
-                requestIdrThrottled();
-            }
-        });
+                    @Override
+                    public void onLoss() {
+                        requestIdrThrottled();
+                    }
+                });
         video.start();
-        startAudio(result);
+        audio = new AudioReceiver(host, Protocol.UDP_AUDIO_PORT, logger);
+        audio.start();
         if (stopped) throw new IllegalStateException("用户已退出，取消串流");
 
-        rtsp.play();
+        controlSocket = new Socket();
+        controlSocket.connect(new InetSocketAddress(host, controlPort), 5000);
+        controlSocket.setTcpNoDelay(true);
+        controlSocket.setSoTimeout(10000);
+        controlOut = controlSocket.getOutputStream();
+        Protocol.JsonLineReader reader =
+                new Protocol.JsonLineReader(controlSocket.getInputStream());
+
+        JSONObject hello = reader.read();
+        if (hello == null || !Protocol.MSG_HELLO.equals(hello.optString("type"))) {
+            throw new IllegalStateException("电脑没回 hello（对方不是奇迹串流电脑端？）"
+                    + (hello == null ? "" : " 收到: " + hello));
+        }
+        String nonce = hello.optString("nonce", "");
+        if (pairingCode.isEmpty()) {
+            logger.log("警告：没有配对口令，鉴权大概率被电脑拒绝（请在连接页填口令）");
+        }
+        JSONObject auth = new JSONObject();
+        auth.put("type", Protocol.MSG_AUTH);
+        auth.put("hmac", Protocol.authHmacHex(pairingCode, nonce));
+        writeNow(auth);
+        JSONObject authReply = reader.read();
+        if (authReply == null
+                || !Protocol.MSG_AUTH_OK.equals(authReply.optString("type"))) {
+            String msg = authReply == null ? "连接被关"
+                    : authReply.optString("message", authReply.toString());
+            throw new IllegalStateException("配对口令鉴权失败：" + msg);
+        }
+        logger.log("控制通道鉴权通过 " + host + ":" + controlPort);
+        callback.onStatus("已连上电脑，正在协商画面…");
         if (stopped) throw new IllegalStateException("用户已退出，取消串流");
 
-        video.startPing();
-        audioPinging = true;
+        JSONObject start = new JSONObject();
+        start.put("type", Protocol.MSG_START_STREAM);
+        start.put("width", width);
+        start.put("height", height);
+        start.put("fps", fps);
+        start.put("bitrate_kbps", bitrateKbps);
+        JSONObject videoCfg = new JSONObject();
+        videoCfg.put("codec", "h264");
+        videoCfg.put("format", "annexb");
+        videoCfg.put("max_frag_payload", Protocol.MAX_FRAG_PAYLOAD);
+        start.put("video", videoCfg);
+        JSONObject audioCfg = new JSONObject();
+        audioCfg.put("codec", "opus");
+        audioCfg.put("sample_rate", Protocol.AUDIO_SAMPLE_RATE);
+        audioCfg.put("channels", Protocol.AUDIO_CHANNELS);
+        audioCfg.put("frame_ms", Protocol.AUDIO_FRAME_MS);
+        start.put("audio", audioCfg);
+        start.put("client_udp_video_port", video.localPort());
+        start.put("client_udp_audio_port", audio.localPort());
+        writeNow(start);
 
-        control = new ControlChannel(host, result.controlPort, result.connectData, riKey,
-                controlEncrypted, logger, new ControlChannel.Callback() {
-            @Override
-            public void onConnected() {
-                logger.log("控制通道已连通");
-                // 主机可能在我们备好前就发过首个 IDR，连通后主动要一帧
-                requestIdrThrottled();
-            }
+        JSONObject started = reader.read();
+        if (started == null
+                || !Protocol.MSG_STREAM_STARTED.equals(started.optString("type"))) {
+            String msg = started == null ? "连接被关"
+                    : started.optString("message", started.toString());
+            throw new IllegalStateException("电脑拒绝开始串流：" + msg);
+        }
+        sessionId = started.optInt("session_id", 0);
+        logger.log("协商完成 session_id=" + sessionId
+                + " 实际 " + started.optInt("width", width) + "x"
+                + started.optInt("height", height) + "x"
+                + started.optInt("fps", fps) + " 码率"
+                + started.optInt("bitrate_kbps", bitrateKbps) + "Kbps");
+        if (stopped) throw new IllegalStateException("用户已退出，取消串流");
 
-            @Override
-            public void onMessage(int type, byte[] payload) {
-                // 阶段1 只记录（ControlChannel 内已限频日志）；输入/反馈类消息后续阶段处理
-            }
+        controlSocket.setSoTimeout(0);
+        controlConnected = true;
+        video.startPing(sessionId);
+        audio.startPing(sessionId);
 
-            @Override
-            public void onTerminated(int code) {
-                if (!stopped) callback.onTerminated("电脑已结束串流（code=" + code + "）");
-            }
-
-            @Override
-            public void onDisconnected(String reason) {
-                if (!stopped) callback.onError(reason);
-            }
-        });
-        control.start();
+        writerThread = new Thread(this::writerLoop, "control-write");
+        writerThread.setDaemon(true);
+        writerThread.start();
+        readerThread = new Thread(() -> readerLoop(reader), "control-read");
+        readerThread.setDaemon(true);
+        readerThread.start();
+        tickThread = new Thread(this::tickLoop, "control-tick");
+        tickThread.setDaemon(true);
+        tickThread.start();
+        lastPingMs = System.currentTimeMillis();
         callback.onStatus("等待第一帧画面…");
+        requestIdrThrottled();
     }
 
-    /** 音频 socket：ping 保活 + 排空计数。本批不解码（Opus 解码后续阶段）。 */
-    private void startAudio(Rtsp.Result result) throws Exception {
-        audioSocket = VideoReceiver.bindClientSocket(50000, logger, "audio");
-        audioSocket.setSoTimeout(100);
-        final byte[] pingPayload = VideoReceiver.normalizePingPayload(
-                result.audioPingPayload, logger, "audio");
-        final int audioPort = result.audioPort;
-        audioThread = new Thread(() -> {
-            byte[] ping = new byte[20];
-            System.arraycopy(pingPayload, 0, ping, 0, 16);
-            long seq = 1;
-            long lastPingMs = 0;
-            byte[] buf = new byte[2048];
-            try {
-                InetAddress addr = InetAddress.getByName(host);
-                while (running) {
-                    long now = System.currentTimeMillis();
-                    if (audioPinging && now - lastPingMs >= 500) {
-                        lastPingMs = now;
-                        Crypto.putBe32(ping, 16, seq++);
-                        try {
-                            audioSocket.send(new DatagramPacket(ping, ping.length, addr, audioPort));
-                        } catch (Exception e) {
-                            if (running) logger.log("audio ping 发送失败: " + e);
-                        }
-                    }
-                    try {
-                        DatagramPacket packet = new DatagramPacket(buf, buf.length);
-                        audioSocket.receive(packet);
-                        audioPackets++;
-                        if (audioPackets == 1) {
-                            logger.log("audio 收到第一个音频包 " + packet.getLength()
-                                    + " 字节（本批不解码）");
-                        }
-                    } catch (SocketTimeoutException ignored) {
-                        // 继续循环发 ping
-                    }
-                }
-            } catch (Exception e) {
-                if (running) logger.log("audio 线程异常: " + e);
+    private void writeNow(JSONObject msg) throws Exception {
+        controlOut.write(Protocol.encodeJsonLine(msg));
+        controlOut.flush();
+    }
+
+    /** 任意线程可调：入队后由写线程发出（UI 线程不碰 socket）。 */
+    void sendControlMessage(JSONObject msg) {
+        if (controlConnected && !stopped) outQueue.offer(Protocol.encodeJsonLine(msg));
+    }
+
+    private void send(String type) {
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", type);
+            sendControlMessage(msg);
+        } catch (Exception ignored) {
+            // JSONObject.put 对 String 不会抛，兜底
+        }
+    }
+
+    private void writerLoop() {
+        try {
+            while (true) {
+                byte[] line = outQueue.take();
+                if (line == POISON) break;
+                controlOut.write(line);
+                controlOut.flush();
             }
-        }, "audio-ping");
-        audioThread.setDaemon(true);
-        audioThread.start();
-        logger.log("音频保活就绪 本地端口=" + audioSocket.getLocalPort()
-                + " 主机=" + host + ":" + audioPort);
+        } catch (InterruptedException ignored) {
+            // stop() 中断
+        } catch (Exception e) {
+            if (running && !stopped) {
+                logger.log("control 写失败: " + e);
+                callback.onError("与电脑的连接断了（写失败）");
+            }
+        }
+    }
+
+    private void readerLoop(Protocol.JsonLineReader reader) {
+        try {
+            JSONObject msg;
+            while (running && (msg = reader.read()) != null) {
+                String type = msg.optString("type", "");
+                switch (type) {
+                    case Protocol.MSG_PONG:
+                        break;
+                    case Protocol.MSG_STREAM_ENDED:
+                        if (!stopped) {
+                            callback.onTerminated("电脑已结束串流"
+                                    + (msg.has("reason")
+                                    ? "（" + msg.optString("reason") + "）" : ""));
+                        }
+                        return;
+                    case Protocol.MSG_ERROR:
+                        logger.log("control 电脑报错 code=" + msg.optString("code")
+                                + " " + msg.optString("message"));
+                        forwardToListener(msg);
+                        break;
+                    default:
+                        // 剪贴板/ok/stats 等：转交小助手侧处理，没有监听者只记日志
+                        if (!forwardToListener(msg)) {
+                            logger.log("control 收到消息 type=" + type);
+                        }
+                        break;
+                }
+            }
+            if (running && !stopped) {
+                callback.onError("与电脑的连接断了");
+            }
+        } catch (Exception e) {
+            if (running && !stopped) {
+                logger.log("control 读失败: " + e);
+                callback.onError("与电脑的连接断了（读失败）");
+            }
+        } finally {
+            controlConnected = false;
+        }
+    }
+
+    private boolean forwardToListener(JSONObject msg) {
+        ControlListener listener = controlListener;
+        if (listener == null) return false;
+        try {
+            listener.onControlMessage(msg);
+        } catch (Exception e) {
+            logger.log("control 监听者处理异常: " + e);
+        }
+        return true;
+    }
+
+    /** 节拍线程：合并刷鼠标/手柄、控制保活 ping。 */
+    private void tickLoop() {
+        while (running && !stopped) {
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException e) {
+                break;
+            }
+            long now = System.currentTimeMillis();
+            flushMouseIfDue(now);
+            flushGamepadIfDue(now);
+            if (controlConnected && now - lastPingMs >= PING_INTERVAL_MS) {
+                lastPingMs = now;
+                send(Protocol.MSG_PING);
+            }
+        }
     }
 
     void requestIdrThrottled() {
         long now = System.currentTimeMillis();
         if (now - lastIdrRequestMs < 1000) return;
         lastIdrRequestMs = now;
-        if (control != null) control.requestIdr();
+        if (controlConnected) {
+            send(Protocol.MSG_REQUEST_IDR);
+            logger.log("control 已请求 IDR");
+        }
     }
 
-    // ---------- 输入（0x0206 负载：BE32 size | LE32 magic | body） ----------
-    private byte[] inputPacket(int magic, byte[] body) {
-        byte[] p = new byte[8 + body.length];
-        Crypto.putBe32(p, 0, 4 + body.length);
-        Crypto.putLe32(p, 4, magic);
-        System.arraycopy(body, 0, p, 8, body.length);
-        return p;
-    }
-    private void sendInput(int magic, byte[] body) {
-        if (control != null) control.sendInput(inputPacket(magic, body));
-    }
+    // ---------- 输入（JSON，字段约定见 Protocol） ----------
+
     void mouseMoveRel(int dx, int dy) {
         if (dx == 0 && dy == 0) return;
-        byte[] b = new byte[4];
-        Crypto.putBe16(b, 0, clamp16(dx)); Crypto.putBe16(b, 2, clamp16(dy));
-        sendInput(7, b);
+        synchronized (this) {
+            pendingDx += dx;
+            pendingDy += dy;
+        }
+        flushMouseIfDue(System.currentTimeMillis());
     }
-    void mouseMoveAbs(int x, int y, int width, int height) {
-        byte[] b = new byte[10];
-        Crypto.putBe16(b, 0, clamp16(x)); Crypto.putBe16(b, 2, clamp16(y));
-        Crypto.putBe16(b, 6, clamp16(width - 1)); Crypto.putBe16(b, 8, clamp16(height - 1));
-        sendInput(5, b);
-    }
-    void mouseButton(boolean down, int button) { // 1左 2中 3右
-        sendInput(down ? 8 : 9, new byte[]{(byte) button});
-    }
-    void mouseScroll(int amount) { // 1/120 轮单位，正=上滚
-        if (amount == 0) return;
-        byte[] b = new byte[6];
-        Crypto.putBe16(b, 0, clamp16(amount)); Crypto.putBe16(b, 2, clamp16(amount));
-        sendInput(10, b);
-    }
-    private static int clamp16(int v) { return Math.max(-32768, Math.min(32767, v)); }
 
-    // 键盘（KEY_DOWN=3 / KEY_UP=4）：body = keyCode BE16(0x8000|VK) | modifiers u8 | zero BE16
-    // modifiers: Shift=0x01 Ctrl=0x02 Alt=0x04 Meta=0x08（社区公开协议笔记）
-    void keyEvent(int vkCode, boolean down, int modifiers) {
-        byte[] b = new byte[5];
-        Crypto.putBe16(b, 0, 0x8000 | (vkCode & 0xFF));
-        b[2] = (byte) modifiers;
-        sendInput(down ? 3 : 4, b);
+    private void flushMouseIfDue(long now) {
+        int dx;
+        int dy;
+        synchronized (this) {
+            if (pendingDx == 0 && pendingDy == 0) return;
+            if (now - lastMouseFlushMs < MOUSE_FLUSH_MS) return;
+            dx = pendingDx;
+            dy = pendingDy;
+            pendingDx = 0;
+            pendingDy = 0;
+            lastMouseFlushMs = now;
+        }
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", Protocol.MSG_MOUSE_MOVE_REL);
+            msg.put("dx", dx);
+            msg.put("dy", dy);
+            sendControlMessage(msg);
+        } catch (Exception ignored) {
+        }
     }
+
+    void mouseMoveAbs(int x, int y, int width, int height) {
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", Protocol.MSG_MOUSE_MOVE_ABS);
+            msg.put("x", x);
+            msg.put("y", y);
+            msg.put("width", width);
+            msg.put("height", height);
+            sendControlMessage(msg);
+        } catch (Exception ignored) {
+        }
+    }
+
+    void mouseButton(boolean down, int button) { // 1左 2中 3右 4/5侧键
+        flushMouseNow();
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", Protocol.MSG_MOUSE_BUTTON);
+            msg.put("button", button);
+            msg.put("down", down);
+            sendControlMessage(msg);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void flushMouseNow() {
+        synchronized (this) {
+            lastMouseFlushMs = 0;
+        }
+        flushMouseIfDue(System.currentTimeMillis());
+    }
+
+    void mouseScroll(int amount) { // 120=一格，正=上滚
+        if (amount == 0) return;
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", Protocol.MSG_MOUSE_SCROLL);
+            msg.put("amount", amount);
+            sendControlMessage(msg);
+        } catch (Exception ignored) {
+        }
+    }
+
+    // 键盘：vk=Windows 虚拟键码，modifiers Shift=1 Ctrl=2 Alt=4 Meta=8
+    void keyEvent(int vkCode, boolean down, int modifiers) {
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", Protocol.MSG_KEY);
+            msg.put("vk", vkCode & 0xFF);
+            msg.put("down", down);
+            msg.put("modifiers", modifiers);
+            sendControlMessage(msg);
+        } catch (Exception ignored) {
+        }
+    }
+
     void keyTap(int vkCode, int modifiers) {
         keyEvent(vkCode, true, modifiers);
         keyEvent(vkCode, false, modifiers);
     }
-    /** UTF8_TEXT(0x17)：提交的文字（含中文 IME 上屏）整段发送，分片防超长。 */
+
+    /** 文字整段发送（含中文 IME 上屏），电脑端用 Unicode 注入。 */
     void sendUtf8Text(String text) {
         if (text == null || text.isEmpty()) return;
         try {
-            byte[] bytes = text.getBytes("UTF-8");
-            int off = 0;
-            while (off < bytes.length) {
-                int len = Math.min(128, bytes.length - off);
-                // 不切断多字节字符：回退到字符边界
-                while (off + len < bytes.length && (bytes[off + len] & 0xC0) == 0x80) len--;
-                byte[] chunk = new byte[len];
-                System.arraycopy(bytes, off, chunk, 0, len);
-                sendInput(0x17, chunk);
-                off += len;
-            }
+            JSONObject msg = new JSONObject();
+            msg.put("type", Protocol.MSG_TEXT);
+            msg.put("text", text);
+            sendControlMessage(msg);
             logger.log("input 已发送文字 " + text.length() + " 字");
         } catch (Exception e) {
             logger.log("input 文字发送失败: " + e);
         }
     }
 
+    /**
+     * 手柄状态：buttons 位定义见 Protocol.BTN_*；摇杆 -1..1（lx 右正、ly 上正，
+     * 屏幕坐标需自行取反 ly），扳机 0..1。50Hz 限频合并，量化后状态不变不发，
+     * 1 秒保活重发一次防电脑端误判掉线/按键卡住。
+     */
+    void gamepadState(int buttons, float lx, float ly, float rx, float ry,
+                      float lt, float rt) {
+        int qLx = quantizeStick(lx);
+        int qLy = quantizeStick(ly);
+        int qRx = quantizeStick(rx);
+        int qRy = quantizeStick(ry);
+        int qLt = quantizeTrigger(lt);
+        int qRt = quantizeTrigger(rt);
+        synchronized (this) {
+            if (buttons == gpButtons && qLx == gpLx && qLy == gpLy
+                    && qRx == gpRx && qRy == gpRy && qLt == gpLt && qRt == gpRt
+                    && gamepadEverSent) {
+                return; // 状态不变不发（保活由节拍线程负责）
+            }
+            gpButtons = buttons;
+            gpLx = qLx;
+            gpLy = qLy;
+            gpRx = qRx;
+            gpRy = qRy;
+            gpLt = qLt;
+            gpRt = qRt;
+            gamepadDirty = true;
+        }
+        flushGamepadIfDue(System.currentTimeMillis());
+    }
+
+    private static int quantizeStick(float v) {
+        if (Float.isNaN(v)) v = 0;
+        v = Math.max(-1f, Math.min(1f, v));
+        return Math.round(v * 32767f);
+    }
+
+    private static int quantizeTrigger(float v) {
+        if (Float.isNaN(v)) v = 0;
+        v = Math.max(0f, Math.min(1f, v));
+        return Math.round(v * 255f);
+    }
+
+    private void flushGamepadIfDue(long now) {
+        JSONObject msg;
+        synchronized (this) {
+            boolean keepalive = gamepadEverSent && !gamepadDirty
+                    && now - lastGamepadSentMs >= GAMEPAD_KEEPALIVE_MS;
+            if (!gamepadDirty && !keepalive) return;
+            if (gamepadDirty && now - lastGamepadFlushMs < GAMEPAD_FLUSH_MS
+                    && gamepadEverSent) {
+                return; // 限频，节拍线程稍后刷
+            }
+            try {
+                msg = new JSONObject();
+                msg.put("type", Protocol.MSG_GAMEPAD);
+                msg.put("buttons", gpButtons);
+                msg.put("lx", gpLx);
+                msg.put("ly", gpLy);
+                msg.put("rx", gpRx);
+                msg.put("ry", gpRy);
+                msg.put("lt", gpLt);
+                msg.put("rt", gpRt);
+            } catch (Exception e) {
+                return;
+            }
+            String json = msg.toString();
+            if (!keepalive && json.equals(lastGamepadJson)) {
+                gamepadDirty = false;
+                return;
+            }
+            lastGamepadJson = json;
+            gamepadDirty = false;
+            gamepadEverSent = true;
+            lastGamepadFlushMs = now;
+            lastGamepadSentMs = now;
+        }
+        sendControlMessage(msg);
+    }
+
+    // ---------- 状态/音频 ----------
+
     boolean isControlConnected() {
-        return control != null && control.isConnected();
+        return controlConnected;
     }
 
     VideoReceiver video() {
         return video;
     }
 
+    AudioReceiver audio() {
+        return audio;
+    }
+
+    int sessionId() {
+        return sessionId;
+    }
+
+    void setMuted(boolean muted) {
+        if (audio != null) audio.setMuted(muted);
+    }
+
     long audioPackets() {
-        return audioPackets;
+        return audio != null ? audio.packets() : 0;
     }
 
     /**
-     * 干净退出：停 ping/控制/收包、关 socket；cancelSession 为 true 时后台调
-     * NVHTTP cancel 结束主机端会话。幂等，可从 UI 线程调。
+     * 干净退出：停节拍/收发、关 UDP、通知电脑 stop_stream 后关 TCP。幂等，
+     * 可从 UI 线程调（关 socket 放后台线程，不阻塞 UI）。
+     * cancelSession 旧参数保留兼容：true 时发 stop_stream 结束电脑端会话。
      */
     void stop(boolean cancelSession) {
         synchronized (this) {
@@ -261,24 +597,38 @@ final class StreamSession {
             stopped = true;
         }
         running = false;
-        audioPinging = false;
-        if (control != null) control.stop();
+        if (tickThread != null) tickThread.interrupt();
         if (video != null) video.stop();
-        if (audioSocket != null) audioSocket.close();
-        if (audioThread != null) audioThread.interrupt();
-        logger.log("串流通道已停（audioPackets=" + audioPackets + "）");
-        if (cancelSession) {
-            Thread t = new Thread(() -> {
-                try {
-                    Probe probe = new Probe(filesDir, logger);
-                    probe.host = host;
-                    probe.cancel();
-                } catch (Exception e) {
-                    logger.log("cancel 会话失败: " + e.getMessage());
+        if (audio != null) audio.stop();
+        logger.log("串流通道已停（audioPackets=" + audioPackets() + "）");
+        boolean wasConnected = controlConnected;
+        controlConnected = false;
+        Thread closer = new Thread(() -> {
+            try {
+                if (wasConnected && controlOut != null) {
+                    if (cancelSession) {
+                        JSONObject stop = new JSONObject();
+                        stop.put("type", Protocol.MSG_STOP_STREAM);
+                        outQueue.offer(Protocol.encodeJsonLine(stop));
+                    }
+                    JSONObject bye = new JSONObject();
+                    bye.put("type", Protocol.MSG_BYE);
+                    outQueue.offer(Protocol.encodeJsonLine(bye));
+                    outQueue.offer(POISON);
+                    if (writerThread != null) writerThread.join(500);
                 }
-            }, "session-cancel");
-            t.setDaemon(true);
-            t.start();
-        }
+            } catch (Exception ignored) {
+                // 退出路径，失败无所谓，电脑靠断开/超时回收
+            } finally {
+                try {
+                    if (controlSocket != null) controlSocket.close();
+                } catch (Exception ignored) {
+                }
+                if (readerThread != null) readerThread.interrupt();
+                if (writerThread != null) writerThread.interrupt();
+            }
+        }, "session-close");
+        closer.setDaemon(true);
+        closer.start();
     }
 }

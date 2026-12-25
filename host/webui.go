@@ -1,0 +1,110 @@
+package main
+
+// 本机网页界面：仅绑 127.0.0.1，显示 IP / 配对码 / 编码器 / 推流状态。
+// 配对码只在本机页面与控制台出现，不对局域网暴露。
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+)
+
+func (h *Host) serveWeb() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", h.webIndex)
+	mux.HandleFunc("/api/status", h.webStatus)
+	mux.HandleFunc("/api/pin/regen", func(w http.ResponseWriter, r *http.Request) {
+		pin := h.newPIN()
+		log.Printf("网页界面刷新配对 PIN：%s", pin)
+		h.webStatus(w, r)
+	})
+	mux.HandleFunc("/api/stream/stop", func(w http.ResponseWriter, r *http.Request) {
+		h.stream.Stop("网页界面停止")
+		h.webStatus(w, r)
+	})
+	addr := fmt.Sprintf("127.0.0.1:%d", h.cfg.WebPort)
+	log.Printf("网页界面 http://%s/", addr)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Printf("网页界面启动失败：%v", err)
+	}
+}
+
+func (h *Host) statusMap() map[string]any {
+	pin, expiry := h.currentPIN()
+	enc, encErr := "", ""
+	if ffmpeg := findFFmpeg(h.cfg); ffmpeg != "" {
+		if e, err := h.stream.probeEncoder(ffmpeg); err != nil {
+			encErr = err.Error()
+		} else {
+			enc = e
+		}
+	}
+	return map[string]any{
+		"name": h.name, "ips": localIPv4s(), "pin": pin,
+		"pin_expiry": expiry.Format("15:04"), "token": h.cfg.Token,
+		"control_port": h.cfg.ControlPort, "video_port": h.cfg.VideoPort,
+		"audio_port": h.cfg.AudioPort, "share_dir": h.cfg.ShareDir,
+		"ffmpeg_found":   findFFmpeg(h.cfg) != "",
+		"encoder_config": h.cfg.Encoder, "encoder_actual": enc,
+		"encoder_error": encErr, "capture_config": h.cfg.Capture,
+		"stream": h.stream.Status(), "time": time.Now().Format("15:04:05"),
+	}
+}
+
+func (h *Host) webStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(h.statusMap())
+}
+
+func (h *Host) webIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	st := h.statusMap()
+	stream := st["stream"].(map[string]any)
+	running, _ := stream["running"].(bool)
+	streamText := "未推流"
+	if running {
+		streamText = fmt.Sprintf("推流中 %v×%v@%v %vKbps 编码器 %v 捕获 %v 音频 %v 已发 %v 帧",
+			stream["width"], stream["height"], stream["fps"],
+			stream["bitrate_kbps"], stream["encoder"], stream["capture"],
+			stream["audio"], stream["frames"])
+	}
+	ffmpegText := "已找到"
+	if st["ffmpeg_found"] == false {
+		ffmpegText = "未找到（推流不可用，把 ffmpeg.exe 放本程序同目录）"
+	}
+	encText := fmt.Sprint(st["encoder_actual"])
+	if encText == "" {
+		encText = "探测失败：" + fmt.Sprint(st["encoder_error"])
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w, `<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="3"><title>奇迹串流电脑主机</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;line-height:1.7}
+.pin{font-size:44px;font-weight:700;letter-spacing:8px}
+.card{border:1px solid #ccc;border-radius:12px;padding:16px 20px;margin:14px 0}
+button{padding:8px 16px;font-size:15px}</style></head><body>
+<h1>奇迹串流 · 电脑主机</h1>
+<div class="card"><div>手机端填本机 IP：<b>%s</b></div>
+<div>配对码（%s 前有效）：</div><div class="pin">%s</div>
+<div>或用持久口令：<code>%s</code></div>
+<form method="post" action="/api/pin/regen"><button>换一个配对码</button></form></div>
+<div class="card">
+<div>状态：<b>%s</b></div>
+<div>ffmpeg：%s</div>
+<div>编码器：配置 %s，实际 %s（NVENC/AMF/QSV 自动探测，x264 兜底）</div>
+<div>捕获：%s（auto=DXGI，失败自动降级 GDI）</div>
+<div>端口：控制 TCP %d / 视频 UDP %d / 音频 UDP %d</div>
+<div>文件互传目录：%s</div>
+<form method="post" action="/api/stream/stop"><button>停止推流</button></form>
+</div><p>页面每 3 秒自动刷新 · %s</p></body></html>`,
+		strings.Join(localIPv4s(), " / "), st["pin_expiry"], st["pin"],
+		st["token"], streamText, ffmpegText, st["encoder_config"], encText,
+		st["capture_config"], h.cfg.ControlPort, h.cfg.VideoPort,
+		h.cfg.AudioPort, st["share_dir"], st["time"])
+}

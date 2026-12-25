@@ -1,0 +1,434 @@
+package main
+
+// TCP 控制服务：PIN 配对 / 口令 HMAC 鉴权后，一条连接可连续发多条命令。
+// 建议手机端：推流+输入走一条长连接，文件/剪贴板/麦克风各开新连接，
+// 避免大文件传输堵住键鼠输入。命令与帧格式见 PROTOCOL.md。
+
+import (
+	"bufio"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+const maxLineBytes = 4 << 20 // 单行 JSON 上限（剪贴板文本）
+
+type connHandler struct {
+	h      *Host
+	conn   net.Conn
+	peer   string
+	peerIP string
+	reader *bufio.Reader
+	writer *bufio.Writer
+}
+
+func (h *Host) acceptLoop(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Printf("控制口接受连接失败：%v", err)
+			return
+		}
+		go h.handleConn(conn)
+	}
+}
+
+func (h *Host) handleConn(conn net.Conn) {
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+	}
+	peerIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	c := &connHandler{h: h, conn: conn, peer: conn.RemoteAddr().String(),
+		peerIP: peerIP, reader: bufio.NewReaderSize(conn, 64*1024),
+		writer: bufio.NewWriterSize(conn, 64*1024)}
+	defer func() {
+		// 推流的归属连接断开 = 手机走了，停流并释放键鼠
+		if h.stream.ownerIs(conn) {
+			h.stream.Stop("手机控制连接断开")
+		}
+		conn.Close()
+	}()
+	if !c.auth() {
+		return
+	}
+	for {
+		_ = conn.SetReadDeadline(time.Time{}) // 长连接不设读超时，靠手机 ping 保活
+		msg, err := c.readJSON()
+		if err != nil {
+			return
+		}
+		if !c.dispatch(msg) {
+			return
+		}
+	}
+}
+
+func (s *StreamManager) ownerIs(conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running && s.owner == conn
+}
+
+func (c *connHandler) send(obj map[string]any) {
+	data, _ := json.Marshal(obj)
+	c.writer.Write(data)
+	c.writer.WriteByte('\n')
+	c.writer.Flush()
+}
+
+func (c *connHandler) sendErr(code, message string) {
+	c.send(map[string]any{"type": "error", "code": code, "message": message})
+}
+
+func (c *connHandler) readJSON() (map[string]any, error) {
+	line, err := c.reader.ReadBytes('\n')
+	if err != nil {
+		return nil, err
+	}
+	if len(line) > maxLineBytes {
+		return nil, fmt.Errorf("单行消息过大")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(line, &obj); err != nil {
+		return nil, fmt.Errorf("消息不是合法 JSON")
+	}
+	return obj, nil
+}
+
+func hmacHex(key, msg string) string {
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(msg))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// auth：服务端发随机 nonce；手机二选一回
+//   - {"type":"auth","hmac":HMAC(持久口令,nonce)} 已配对设备
+//   - {"type":"pair","pin_hmac":HMAC(PIN,nonce)} 首次配对，成功下发持久口令
+func (c *connHandler) auth() bool {
+	h := c.h
+	if h.authLocked(c.peerIP) {
+		c.sendErr("auth_locked", "失败次数过多，请 60 秒后再试")
+		return false
+	}
+	nonce := randomHex(16)
+	c.send(map[string]any{"type": "hello", "version": protocolVersion,
+		"nonce": nonce, "host_name": h.name})
+	_ = c.conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	msg, err := c.readJSON()
+	if err != nil {
+		return false
+	}
+	switch msg["type"] {
+	case "auth":
+		given, _ := msg["hmac"].(string)
+		if hmac.Equal([]byte(given), []byte(hmacHex(h.cfg.Token, nonce))) {
+			h.authOK(c.peerIP)
+			c.send(map[string]any{"type": "auth_ok", "version": protocolVersion,
+				"host_name": h.name})
+			log.Printf("%s 鉴权通过（持久口令）", c.peer)
+			return true
+		}
+		// 手机端填 6 位配对码也行：校验当前 PIN，通过后下发持久口令并轮换 PIN
+		pin, _ := h.currentPIN()
+		if hmac.Equal([]byte(given), []byte(hmacHex(pin, nonce))) {
+			h.authOK(c.peerIP)
+			c.send(map[string]any{"type": "auth_ok", "version": protocolVersion,
+				"host_name": h.name, "token": h.cfg.Token})
+			log.Printf("%s 鉴权通过（配对码），已下发持久口令", c.peer)
+			h.newPIN()
+			return true
+		}
+	case "pair":
+		pin, _ := h.currentPIN()
+		given, _ := msg["pin_hmac"].(string)
+		if hmac.Equal([]byte(given), []byte(hmacHex(pin, nonce))) {
+			h.authOK(c.peerIP)
+			c.send(map[string]any{"type": "pair_ok", "version": protocolVersion,
+				"host_name": h.name, "token": h.cfg.Token})
+			log.Printf("%s 配对成功（PIN），已下发持久口令", c.peer)
+			h.newPIN() // 用过的 PIN 立即轮换
+			return true
+		}
+	}
+	h.authFailed(c.peerIP)
+	c.sendErr("auth_failed", "口令/PIN 错误，已拒绝连接")
+	log.Printf("%s 鉴权失败，已拒绝", c.peer)
+	return false
+}
+
+// dispatch 返回 false 表示关闭连接。
+func (c *connHandler) dispatch(msg map[string]any) bool {
+	h := c.h
+	switch msg["type"] {
+	case "ping":
+		c.send(map[string]any{"type": "pong", "version": protocolVersion,
+			"time": time.Now().Unix(), "host_name": h.name,
+			"stream": h.stream.Status(), "message": "电脑主机在线"})
+	case "stats", "status":
+		c.send(map[string]any{"type": msg["type"], "host_name": h.name,
+			"stream": h.stream.Status(), "share_dir": h.cfg.ShareDir,
+			"encoder_config": h.cfg.Encoder, "capture_config": h.cfg.Capture,
+			"ffmpeg_found": findFFmpeg(h.cfg) != ""})
+	case "start_stream", "stream_start":
+		params := StreamParams{
+			Width: int(numOr(msg, "width", 0)), Height: int(numOr(msg, "height", 0)),
+			FPS: int(numOr(msg, "fps", 0)), BitrateKbps: int(numOr(msg, "bitrate_kbps", 0)),
+			Audio: true, AudioFrameMs: 10, MaxFrag: mediaPayloadMax,
+		}
+		if v, ok := msg["video"].(map[string]any); ok {
+			params.MaxFrag = int(numOr(v, "max_frag_payload", mediaPayloadMax))
+		}
+		if a, ok := msg["audio"].(map[string]any); ok {
+			params.AudioFrameMs = int(numOr(a, "frame_ms", 10))
+		}
+		if v, ok := msg["audio_enabled"].(bool); ok {
+			params.Audio = v
+		}
+		res, err := h.stream.Start(c.conn, params)
+		if err != nil {
+			c.sendErr("stream_failed", err.Error())
+		} else {
+			c.send(res)
+		}
+	case "stop_stream", "stream_stop":
+		h.stream.Stop("手机请求停止")
+		c.send(map[string]any{"type": "stream_ended", "reason": "已停止"})
+	case "request_idr":
+		h.stream.RequestIDR()
+	case "bye":
+		return false
+	case "mouse_move_rel", "mouse_move_abs", "mouse_button", "mouse_scroll",
+		"key", "text", "gamepad", "input":
+		h.input.Handle(msg)
+		// 输入不回执，省延迟
+	case "list_files":
+		c.listFiles()
+	case "upload":
+		return c.upload(msg)
+	case "download":
+		return c.download(msg)
+	case "get_clipboard":
+		text, err := clipboardGet()
+		if err != nil {
+			c.sendErr("clipboard_failed", err.Error())
+		} else {
+			c.send(map[string]any{"type": "clipboard", "text": text})
+			log.Printf("%s 读取电脑剪贴板（%d 字）", c.peer, len([]rune(text)))
+		}
+	case "set_clipboard":
+		text, _ := msg["text"].(string)
+		if err := clipboardSet(text); err != nil {
+			c.sendErr("clipboard_failed", err.Error())
+		} else {
+			c.send(map[string]any{"type": "ok", "message": "已写入电脑剪贴板"})
+			log.Printf("%s 写入电脑剪贴板（%d 字）", c.peer, len([]rune(text)))
+		}
+	case "power":
+		action, _ := msg["action"].(string)
+		delay := 5
+		if d, ok := msg["delay_seconds"].(float64); ok {
+			delay = int(d)
+		}
+		if err := powerAction(action, delay, h.cfg.DryRunPower); err != nil {
+			c.sendErr("power_failed", err.Error())
+		} else {
+			name := "关机"
+			if action == "restart" {
+				name = "重启"
+			}
+			c.send(map[string]any{"type": "ok", "message": "已下达" + name + "命令"})
+		}
+	case "mic_start":
+		return c.mic(msg)
+	default:
+		c.sendErr("bad_command", fmt.Sprintf("不认识的命令：%v", msg["type"]))
+	}
+	return true
+}
+
+// ---- 文件互传 ----
+
+func safeBasename(name string) (string, error) {
+	name = strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	base := name[strings.LastIndex(name, "/")+1:]
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, 0) {
+		return "", fmt.Errorf("文件名不合法")
+	}
+	for _, ch := range `<>:"|?*` {
+		base = strings.ReplaceAll(base, string(ch), "_")
+	}
+	return base, nil
+}
+
+func (c *connHandler) listFiles() {
+	share := c.h.cfg.ShareDir
+	_ = os.MkdirAll(share, 0o755)
+	entries, err := os.ReadDir(share)
+	if err != nil {
+		c.sendErr("list_failed", err.Error())
+		return
+	}
+	files := []map[string]any{}
+	for _, e := range entries {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".part") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, map[string]any{"name": e.Name(),
+			"size": info.Size(), "mtime": info.ModTime().Unix()})
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i]["name"].(string) < files[j]["name"].(string)
+	})
+	c.send(map[string]any{"type": "file_list", "files": files})
+}
+
+func (c *connHandler) upload(msg map[string]any) bool {
+	nameRaw, _ := msg["name"].(string)
+	name, err := safeBasename(nameRaw)
+	if err != nil {
+		c.sendErr("bad_name", err.Error())
+		return true
+	}
+	sizeF, _ := msg["size"].(float64)
+	size := int64(sizeF)
+	if size < 0 || size > c.h.cfg.MaxUploadBytes {
+		c.sendErr("bad_size", fmt.Sprintf("文件大小不合法或超过上限 %d 字节",
+			c.h.cfg.MaxUploadBytes))
+		return true
+	}
+	share := c.h.cfg.ShareDir
+	_ = os.MkdirAll(share, 0o755)
+	final := filepath.Join(share, name)
+	if _, err := os.Stat(final); err == nil { // 同名不覆盖，加序号
+		ext := filepath.Ext(name)
+		stem := strings.TrimSuffix(name, ext)
+		for i := 1; ; i++ {
+			final = filepath.Join(share, fmt.Sprintf("%s (%d)%s", stem, i, ext))
+			if _, err := os.Stat(final); os.IsNotExist(err) {
+				break
+			}
+		}
+	}
+	part := final + ".part"
+	c.send(map[string]any{"type": "ready", "name": filepath.Base(final)})
+	_ = c.conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
+	f, err := os.Create(part)
+	if err != nil {
+		c.sendErr("upload_failed", err.Error())
+		return false
+	}
+	sha := sha256.New()
+	written, copyErr := io.CopyN(io.MultiWriter(f, sha), c.reader, size)
+	f.Close()
+	if copyErr != nil || written != size {
+		os.Remove(part)
+		log.Printf("%s 上传中断 %s：%d/%d %v", c.peer, name, written, size, copyErr)
+		return false
+	}
+	if err := os.Rename(part, final); err != nil {
+		c.sendErr("upload_failed", err.Error())
+		return true
+	}
+	c.send(map[string]any{"type": "upload_ok", "name": filepath.Base(final),
+		"size": size, "sha256": hex.EncodeToString(sha.Sum(nil)),
+		"message": "已保存到电脑：" + filepath.Base(final)})
+	log.Printf("%s 上传完成 %s（%d 字节）", c.peer, filepath.Base(final), size)
+	return true
+}
+
+func (c *connHandler) download(msg map[string]any) bool {
+	nameRaw, _ := msg["name"].(string)
+	name, err := safeBasename(nameRaw)
+	if err != nil {
+		c.sendErr("bad_name", err.Error())
+		return true
+	}
+	path := filepath.Join(c.h.cfg.ShareDir, name)
+	f, err := os.Open(path)
+	if err != nil {
+		c.sendErr("not_found", "电脑共享目录里没有这个文件："+name)
+		return true
+	}
+	defer f.Close()
+	info, _ := f.Stat()
+	c.send(map[string]any{"type": "download_start", "name": name,
+		"size": info.Size()})
+	sha := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(c.writer, sha), f); err != nil {
+		log.Printf("%s 下载中断 %s：%v", c.peer, name, err)
+		return false
+	}
+	c.writer.Flush()
+	c.send(map[string]any{"type": "download_end", "name": name,
+		"size": info.Size(), "sha256": hex.EncodeToString(sha.Sum(nil))})
+	log.Printf("%s 下载 %s（%d 字节）", c.peer, name, info.Size())
+	return true
+}
+
+// ---- 手机麦克风上行 ----
+
+func (c *connHandler) mic(msg map[string]any) bool {
+	sampleRate := int(numOr(msg, "sample_rate", 16000))
+	channels := int(numOr(msg, "channels", 1))
+	bits := int(numOr(msg, "bits", 16))
+	sink, note, err := openMicSink(c.h.cfg, sampleRate, channels, bits)
+	if err != nil {
+		c.sendErr("mic_unavailable", err.Error())
+		log.Printf("%s 麦克风上行被拒绝：%v", c.peer, err)
+		return true
+	}
+	c.send(map[string]any{"type": "mic_ready", "message": note})
+	var total int64
+	head := make([]byte, 4)
+	for {
+		_ = c.conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		if _, err := io.ReadFull(c.reader, head); err != nil {
+			break
+		}
+		length := int64(head[0])<<24 | int64(head[1])<<16 |
+			int64(head[2])<<8 | int64(head[3])
+		if length == 0 {
+			break
+		}
+		if length > 1<<20 {
+			log.Printf("%s 麦克风帧过大 %d，断开", c.peer, length)
+			break
+		}
+		pcm := make([]byte, length)
+		if _, err := io.ReadFull(c.reader, pcm); err != nil {
+			break
+		}
+		if err := sink.Write(pcm); err != nil {
+			log.Printf("麦克风写入失败：%v", err)
+			break
+		}
+		total += length
+	}
+	sink.Close()
+	c.send(map[string]any{"type": "mic_stopped", "bytes": total,
+		"message": "麦克风上行已结束"})
+	log.Printf("%s 麦克风上行结束，共 %d 字节 PCM", c.peer, total)
+	return true
+}
+
+func numOr(msg map[string]any, key string, def float64) float64 {
+	if v, ok := msg[key].(float64); ok {
+		return v
+	}
+	return def
+}
