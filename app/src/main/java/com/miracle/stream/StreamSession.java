@@ -466,8 +466,18 @@ final class StreamSession implements StreamControl {
 
     @Override
     public void keyTap(int vkCode, int modifiers) {
-        keyEvent(vkCode, true, modifiers);
-        keyEvent(vkCode, false, modifiers);
+        if (modifiers == 0) {
+            keyEvent(vkCode, true, 0);
+            keyEvent(vkCode, false, 0);
+            return;
+        }
+        // 系统快捷键（Win+D/Win+Tab 等）：按下后留间隔再松开，
+        // 立即 down/up 会被 Windows 外壳当作无效组合键吞掉。
+        new Thread(() -> {
+            keyEvent(vkCode, true, modifiers);
+            try { Thread.sleep(60); } catch (InterruptedException ignored) { }
+            keyEvent(vkCode, false, modifiers);
+        }, "key-tap").start();
     }
 
     /** 文字整段发送（含中文 IME 上屏），计算机端用 Unicode 注入。 */

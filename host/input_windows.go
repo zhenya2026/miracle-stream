@@ -14,7 +14,8 @@ import (
 
 var (
 	user32        = syscall.NewLazyDLL("user32.dll")
-	procSendInput = user32.NewProc("SendInput")
+	procSendInput    = user32.NewProc("SendInput")
+	procMapVirtualKey = user32.NewProc("MapVirtualKeyW")
 )
 
 const (
@@ -36,6 +37,7 @@ const (
 
 	keyUpFlag    = 0x0002
 	keyUnicodeFl = 0x0004
+	keyExtended  = 0x0001 // KEYEVENTF_EXTENDEDKEY
 )
 
 // INPUT 结构体：amd64 上 sizeof=40。union 用 32 字节填充，手动填字段。
@@ -118,12 +120,32 @@ func keyInput(vk, scan uint16, flags uint32) {
 	sendInput(&in)
 }
 
+// isExtendedVK 扩展键（Win/方向键/Home 区/右 Ctrl/右 Alt 等）：
+ // 不带 KEYEVENTF_EXTENDEDKEY 时 Windows 外壳会忽略 Win+D、Win+Tab 等组合键。
+func isExtendedVK(vk int) bool {
+	switch vk {
+	case 0x5B, 0x5C, 0x5D, // Win 左/右/Menu
+		0xA3, 0xA5, // 右 Ctrl/右 Alt
+		0x21, 0x22, 0x23, 0x24, // PgUp/PgDn/End/Home
+		0x25, 0x26, 0x27, 0x28, // 方向键
+		0x2D, 0x2E, // Insert/Delete
+		0x6F, 0x90, 0x9D: // 小键盘除号/NumLock/Pause
+		return true
+	}
+	return false
+}
+
 func injectKey(vk int, down bool) {
 	var flags uint32
 	if !down {
 		flags = keyUpFlag
 	}
-	keyInput(uint16(vk), 0, flags)
+	if isExtendedVK(vk) {
+		flags |= keyExtended
+	}
+	// 带真实扫描码：只给 VK、扫描码为 0 时部分外壳快捷键不认
+	scan, _, _ := procMapVirtualKey.Call(uintptr(vk), 0) // MAPVK_VK_TO_VSC
+	keyInput(uint16(vk), uint16(scan), flags)
 }
 
 func injectUnicode(r rune) {

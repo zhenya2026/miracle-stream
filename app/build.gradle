@@ -10,8 +10,8 @@ android {
         applicationId 'com.miracle.stream'
         minSdk 26
         targetSdk 34
-        versionCode 18
-        versionName '1.8-pro-copy'
+        versionCode 19
+        versionName '1.9-shortcut-fix'
     }
 
     signingConfigs {

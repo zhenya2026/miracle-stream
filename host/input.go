@@ -8,6 +8,7 @@ package main
 import (
 	"log"
 	"sync"
+	"time"
 )
 
 // XInput 按钮位（手机端按此发送 gamepad.buttons）
@@ -134,6 +135,10 @@ func (in *InputInjector) Handle(msg map[string]any) {
 					in.pressedKeys[mvk] = true
 					injectKey(mvk, true)
 				}
+			}
+			if mods != 0 {
+				// 修饰键先落地再按主键，Win+D/Win+Tab 等外壳快捷键才认
+				time.Sleep(30 * time.Millisecond)
 			}
 			in.keyMods[vk] = mods
 			in.pressedKeys[vk] = true

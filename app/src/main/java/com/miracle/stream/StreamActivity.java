@@ -39,7 +39,6 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -192,11 +191,9 @@ public class StreamActivity extends Activity {
     private FrameLayout rootLayout;
     private LinearLayout menuPanel;
     private Button floatButton;
-    private LinearLayout specialKeyBar;
     private KeyboardCaptureView keyboardCapture;
     private boolean keyboardOpen;
     private int stickyModifiers; // Shift1 Ctrl2 Alt4 Meta8
-    private final java.util.Map<Integer, Button> modifierButtons = new java.util.HashMap<>();
     private Button mouseSpeedButton;
     private Button skinButton;
     private final Runnable hideMenuRunnable = () -> setMenuVisible(false);
@@ -844,35 +841,7 @@ public class StreamActivity extends Activity {
                 Gravity.BOTTOM);
         root.addView(logPanel, logLp);
 
-        // 特殊键条：键盘打开时显示在系统键盘上方
-        specialKeyBar = new LinearLayout(this);
-        specialKeyBar.setOrientation(LinearLayout.HORIZONTAL);
-        specialKeyBar.setGravity(Gravity.CENTER_VERTICAL);
-        specialKeyBar.setBackgroundColor(Color.argb(220, 16, 19, 25));
-        specialKeyBar.setPadding(dp(8), dp(6), dp(8), dp(6));
-        specialKeyBar.setVisibility(View.GONE);
-        addSpecialKey("Esc", 0x1B, 0);
-        addSpecialKey("Tab", 0x09, 0);
-        addModifierKey("Ctrl", 0x02);
-        addModifierKey("Alt", 0x04);
-        addModifierKey("Win", 0x08);
-        addModifierKey("Shift", 0x01);
-        addSpecialKey("←", 0x25, 0);
-        addSpecialKey("↑", 0x26, 0);
-        addSpecialKey("↓", 0x28, 0);
-        addSpecialKey("→", 0x27, 0);
-        addSpecialKey("⌫", 0x08, 0);
-        addSpecialKey("回车", 0x0D, 0);
-        specialKeyBar.addView(overlayButton("收起键盘", v -> setKeyboardOpen(false)));
-        HorizontalScrollView specialScroll = new HorizontalScrollView(this);
-        specialScroll.setHorizontalScrollBarEnabled(false);
-        specialScroll.addView(specialKeyBar);
-        specialScroll.setVisibility(View.GONE);
-        specialKeyBar.setTag(specialScroll);
-        root.addView(specialScroll, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM));
-
+        // 键盘只弹手机系统键盘，不再显示常用按键条（用户要求）
         // 键盘捕获视图：不可见，承接系统键盘/中文 IME 上屏文字
         keyboardCapture = new KeyboardCaptureView(this);
         keyboardCapture.setFocusable(true);
@@ -2666,8 +2635,6 @@ public class StreamActivity extends Activity {
             return;
         }
         keyboardOpen = open;
-        specialKeyBar.setVisibility(View.VISIBLE);
-        ((View) specialKeyBar.getTag()).setVisibility(open ? View.VISIBLE : View.GONE);
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         if (open) {
             keyboardCapture.requestFocus();
@@ -2676,37 +2643,12 @@ public class StreamActivity extends Activity {
         } else {
             imm.hideSoftInputFromWindow(keyboardCapture.getWindowToken(), 0);
             stickyModifiers = 0;
-            refreshModifierButtons();
             hideSystemBars();
         }
     }
 
-    private void addSpecialKey(String label, int vk, int ignored) {
-        specialKeyBar.addView(overlayButton(label, v -> {
-            if (viewOnly) return;
-            if (session != null) session.keyTap(vk, stickyModifiers);
-            appendLog("按键 " + label + (stickyModifiers != 0 ? "（修饰=" + stickyModifiers + "）" : ""));
-            stickyModifiers = 0;
-            refreshModifierButtons();
-        }));
-    }
 
-    private void addModifierKey(String label, int flag) {
-        Button b = overlayButton(label, v -> {
-            stickyModifiers ^= flag;
-            refreshModifierButtons();
-        });
-        modifierButtons.put(flag, b);
-        specialKeyBar.addView(b);
-    }
 
-    private void refreshModifierButtons() {
-        for (java.util.Map.Entry<Integer, Button> e : modifierButtons.entrySet()) {
-            boolean on = (stickyModifiers & e.getKey()) != 0;
-            e.getValue().setBackgroundColor(on
-                    ? Color.argb(200, 46, 140, 80) : Color.argb(120, 40, 90, 60));
-        }
-    }
 
     /** Android KeyEvent 键码 → Windows VK（协议笔记键码表）。找不到返回 0。 */
     static int androidToVk(int keyCode) {
@@ -2795,8 +2737,7 @@ public class StreamActivity extends Activity {
                         if (text.length() == 1 && text.charAt(0) == '\n') {
                             session.keyTap(0x0D, stickyModifiers);
                             stickyModifiers = 0;
-                            refreshModifierButtons();
-                        } else {
+                                        } else {
                             session.sendUtf8Text(text.toString());
                         }
                     }
