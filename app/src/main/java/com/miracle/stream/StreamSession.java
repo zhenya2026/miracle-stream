@@ -206,6 +206,39 @@ final class StreamSession {
     }
     private static int clamp16(int v) { return Math.max(-32768, Math.min(32767, v)); }
 
+    // 键盘（KEY_DOWN=3 / KEY_UP=4）：body = keyCode BE16(0x8000|VK) | modifiers u8 | zero BE16
+    // modifiers: Shift=0x01 Ctrl=0x02 Alt=0x04 Meta=0x08（社区公开协议笔记）
+    void keyEvent(int vkCode, boolean down, int modifiers) {
+        byte[] b = new byte[5];
+        Crypto.putBe16(b, 0, 0x8000 | (vkCode & 0xFF));
+        b[2] = (byte) modifiers;
+        sendInput(down ? 3 : 4, b);
+    }
+    void keyTap(int vkCode, int modifiers) {
+        keyEvent(vkCode, true, modifiers);
+        keyEvent(vkCode, false, modifiers);
+    }
+    /** UTF8_TEXT(0x17)：提交的文字（含中文 IME 上屏）整段发送，分片防超长。 */
+    void sendUtf8Text(String text) {
+        if (text == null || text.isEmpty()) return;
+        try {
+            byte[] bytes = text.getBytes("UTF-8");
+            int off = 0;
+            while (off < bytes.length) {
+                int len = Math.min(128, bytes.length - off);
+                // 不切断多字节字符：回退到字符边界
+                while (off + len < bytes.length && (bytes[off + len] & 0xC0) == 0x80) len--;
+                byte[] chunk = new byte[len];
+                System.arraycopy(bytes, off, chunk, 0, len);
+                sendInput(0x17, chunk);
+                off += len;
+            }
+            logger.log("input 已发送文字 " + text.length() + " 字");
+        } catch (Exception e) {
+            logger.log("input 文字发送失败: " + e);
+        }
+    }
+
     boolean isControlConnected() {
         return control != null && control.isConnected();
     }

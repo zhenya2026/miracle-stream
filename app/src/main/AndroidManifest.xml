@@ -25,6 +25,7 @@
             android:name=".StreamActivity"
             android:exported="false"
             android:screenOrientation="landscape"
+            android:windowSoftInputMode="adjustResize|stateHidden"
             android:configChanges="orientation|screenSize|keyboardHidden" />
     </application>
 </manifest>

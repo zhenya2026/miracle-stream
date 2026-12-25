@@ -23,10 +23,19 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.content.SharedPreferences;
+import android.graphics.drawable.GradientDrawable;
+import android.text.InputType;
+import android.view.KeyEvent;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 
 import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
@@ -76,8 +85,27 @@ public class StreamActivity extends Activity {
     private Thread outputThread;
 
     private boolean absoluteTouch; // false=鼠标相对模式，true=绝对触控
-    private boolean fillCrop = true; // true=裁切铺满无黑边，false=完整画面
+    // 画面模式：0=完整显示不裁内容（默认） 1=微铺满轻裁 2=铺满全裁（去主机黑边）
+    private int displayMode;
+    private static final float[] CROP_FACTORS = {1.0f, 1.10f, 1.22f};
+    private static final String[] DISPLAY_LABELS = {"完整", "微铺满", "铺满"};
+    // 鼠标速度档：默认中档 0.8（旧版 1.6 太快，用户反馈）
+    private int mouseSpeedIdx = 1;
+    private static final float[] MOUSE_SPEEDS = {0.5f, 0.8f, 1.2f};
+    private static final String[] MOUSE_SPEED_LABELS = {"慢", "中", "快"};
     private FrameLayout rootLayout;
+    private LinearLayout menuPanel;
+    private Button floatButton;
+    private LinearLayout specialKeyBar;
+    private KeyboardCaptureView keyboardCapture;
+    private boolean keyboardOpen;
+    private int stickyModifiers; // Shift1 Ctrl2 Alt4 Meta8
+    private final java.util.Map<Integer, Button> modifierButtons = new java.util.HashMap<>();
+    private Button displayButton;
+    private Button mouseSpeedButton;
+    private Button fpsButton;
+    private Button bitrateButton;
+    private final Runnable hideMenuRunnable = () -> setMenuVisible(false);
 
     private volatile long renderedFrames;
     private volatile boolean firstRendered;
@@ -111,6 +139,11 @@ public class StreamActivity extends Activity {
         String riKeyHex = getIntent().getStringExtra(EXTRA_RIKEY_HEX);
         appTitle = getIntent().getStringExtra(EXTRA_APP_TITLE);
         if (appTitle == null) appTitle = "";
+        SharedPreferences prefs = getSharedPreferences("stream", MODE_PRIVATE);
+        displayMode = prefs.getInt("displayMode", 0); // 默认完整，不裁内容
+        if (displayMode < 0 || displayMode > 2) displayMode = 0;
+        mouseSpeedIdx = prefs.getInt("mouseSpeedIdx", 1);
+        if (mouseSpeedIdx < 0 || mouseSpeedIdx > 2) mouseSpeedIdx = 1;
 
         FrameLayout root = new FrameLayout(this);
         rootLayout = root;
@@ -157,9 +190,8 @@ public class StreamActivity extends Activity {
             int w = right - left;
             int h = bottom - top;
             if (w <= 0 || h <= 0) return;
-            float scale = fillCrop
-                    ? Math.max(w / (float) WIDTH, h / (float) HEIGHT) * 1.22f // 裁掉主机补的左右黑边
-                    : Math.min(w / (float) WIDTH, h / (float) HEIGHT);
+            float scale = Math.min(w / (float) WIDTH, h / (float) HEIGHT)
+                    * CROP_FACTORS[displayMode];
             int vw = Math.round(WIDTH * scale);
             int vh = Math.round(HEIGHT * scale);
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
@@ -171,37 +203,127 @@ public class StreamActivity extends Activity {
             }
         });
 
-        // 顶部状态栏：状态文字 + 日志 + 退出
-        LinearLayout topBar = new LinearLayout(this);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackgroundColor(Color.argb(150, 0, 0, 0));
-        topBar.setPadding(dp(14), dp(8), dp(10), dp(8));
+        // 菜单面板：默认隐藏（出画面后自动收起），悬浮按钮/点屏幕上边缘呼出，4 秒无操作自动隐藏
+        menuPanel = new LinearLayout(this);
+        menuPanel.setOrientation(LinearLayout.VERTICAL);
+        menuPanel.setBackgroundColor(Color.argb(190, 8, 10, 14));
+        menuPanel.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
         statusView = new TextView(this);
         statusView.setTextColor(Color.WHITE);
         statusView.setTextSize(15);
         statusView.setText(sessionStatus);
-        topBar.addView(statusView, new LinearLayout.LayoutParams(
+        statusRow.addView(statusView, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        topBar.addView(overlayButton("鼠标", v -> {
+        statusRow.addView(overlayButton("收起", v -> setMenuVisible(false)));
+        menuPanel.addView(statusRow);
+
+        LinearLayout row1 = menuRow();
+        row1.addView(overlayButton("鼠标", v -> {
             absoluteTouch = !absoluteTouch;
             ((Button) v).setText(absoluteTouch ? "触控" : "鼠标");
             appendLog("输入模式=" + (absoluteTouch ? "绝对触控（点哪到哪）" : "鼠标相对（滑动移光标，轻点左键，长按右键，双指滚动）"));
+            pokeMenu();
         }));
-        topBar.addView(overlayButton("铺满", v -> {
-            fillCrop = !fillCrop;
-            ((Button) v).setText(fillCrop ? "铺满" : "完整");
+        displayButton = overlayButton("画面:" + DISPLAY_LABELS[displayMode], v -> {
+            displayMode = (displayMode + 1) % 3;
+            getSharedPreferences("stream", MODE_PRIVATE).edit()
+                    .putInt("displayMode", displayMode).apply();
+            displayButton.setText("画面:" + DISPLAY_LABELS[displayMode]);
             rootLayout.requestLayout();
-            appendLog("画面模式=" + (fillCrop ? "裁切铺满（无黑边，边缘略裁）" : "完整画面（可能有黑边）"));
+            appendLog("画面模式=" + DISPLAY_LABELS[displayMode]
+                    + (displayMode == 0 ? "（完整显示，不裁内容）" : "（裁切倍率 " + CROP_FACTORS[displayMode] + "）"));
+            pokeMenu();
+        });
+        row1.addView(displayButton);
+        row1.addView(overlayButton("键盘", v -> {
+            setMenuVisible(false);
+            setKeyboardOpen(!keyboardOpen);
         }));
-        topBar.addView(overlayButton("日志", v -> {
+        row1.addView(overlayButton("日志", v -> {
             boolean show = logPanel.getVisibility() != View.VISIBLE;
             logPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+            pokeMenu();
         }));
-        topBar.addView(overlayButton("退出", v -> stopAndFinish(true)));
-        root.addView(topBar, new FrameLayout.LayoutParams(
+        row1.addView(overlayButton("退出", v -> stopAndFinish(true)));
+        equalizeRow(row1);
+        menuPanel.addView(row1);
+
+        LinearLayout row2 = menuRow();
+        mouseSpeedButton = overlayButton("鼠标速度:" + MOUSE_SPEED_LABELS[mouseSpeedIdx], v -> {
+            mouseSpeedIdx = (mouseSpeedIdx + 1) % 3;
+            getSharedPreferences("stream", MODE_PRIVATE).edit()
+                    .putInt("mouseSpeedIdx", mouseSpeedIdx).apply();
+            mouseSpeedButton.setText("鼠标速度:" + MOUSE_SPEED_LABELS[mouseSpeedIdx]);
+            appendLog("鼠标速度=" + MOUSE_SPEED_LABELS[mouseSpeedIdx] + "（倍率 " + MOUSE_SPEEDS[mouseSpeedIdx] + "）");
+            pokeMenu();
+        });
+        row2.addView(mouseSpeedButton);
+        fpsButton = overlayButton(fpsLabel(), v -> {
+            int[] opts = {30, 60, 90, 144};
+            int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
+            int next = opts[0];
+            for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
+            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("fps", next).apply();
+            fpsButton.setText(fpsLabel());
+            Toast.makeText(this, "帧率已改 " + next + "，退出重连后生效", Toast.LENGTH_SHORT).show();
+            appendLog("帧率设置=" + next + "（重连生效，协议协商时定）");
+            pokeMenu();
+        });
+        row2.addView(fpsButton);
+        bitrateButton = overlayButton(bitrateLabel(), v -> {
+            int[] opts = {0, 8000, 14000, 30000};
+            int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
+            int next = opts[0];
+            for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
+            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("bitrate", next).apply();
+            bitrateButton.setText(bitrateLabel());
+            Toast.makeText(this, "画质/带宽已改，退出重连后生效", Toast.LENGTH_SHORT).show();
+            appendLog("画质/带宽设置=" + bitrateLabel() + "（重连生效，协议协商时定）");
+            pokeMenu();
+        });
+        row2.addView(bitrateButton);
+        equalizeRow(row2);
+        menuPanel.addView(row2);
+
+        // 后续批次功能：预留入口置灰，不假装可用
+        LinearLayout row3 = menuRow();
+        row3.addView(disabledButton("文件互传·即将推出"));
+        row3.addView(disabledButton("5G直连·即将推出"));
+        row3.addView(disabledButton("远程关机·即将推出"));
+        row3.addView(disabledButton("手柄锁定·即将推出"));
+        equalizeRow(row3);
+        menuPanel.addView(row3);
+
+        ScrollView menuScroll = new ScrollView(this);
+        menuScroll.addView(menuPanel);
+        root.addView(menuScroll, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP));
+        menuScroll.setVisibility(View.VISIBLE);
+        menuPanel.setTag(menuScroll);
+
+        // 悬浮小按钮：菜单隐藏时常驻右上角，半透明不挡画面
+        floatButton = new Button(this);
+        floatButton.setText("☰");
+        floatButton.setTextSize(16);
+        floatButton.setTextColor(Color.argb(200, 255, 255, 255));
+        floatButton.setAllCaps(false);
+        GradientDrawable floatBg = new GradientDrawable();
+        floatBg.setColor(Color.argb(90, 20, 24, 30));
+        floatBg.setCornerRadius(dp(20));
+        floatButton.setBackground(floatBg);
+        floatButton.setPadding(0, 0, 0, 0);
+        floatButton.setVisibility(View.GONE);
+        floatButton.setOnClickListener(v -> setMenuVisible(true));
+        FrameLayout.LayoutParams floatLp = new FrameLayout.LayoutParams(dp(44), dp(44),
+                Gravity.TOP | Gravity.END);
+        floatLp.topMargin = dp(10);
+        floatLp.rightMargin = dp(10);
+        root.addView(floatButton, floatLp);
 
         // 日志面板（高级区，验收复制用）
         logPanel = new LinearLayout(this);
@@ -229,8 +351,44 @@ public class StreamActivity extends Activity {
                 Gravity.BOTTOM);
         root.addView(logPanel, logLp);
 
+        // 特殊键条：键盘打开时显示在系统键盘上方
+        specialKeyBar = new LinearLayout(this);
+        specialKeyBar.setOrientation(LinearLayout.HORIZONTAL);
+        specialKeyBar.setGravity(Gravity.CENTER_VERTICAL);
+        specialKeyBar.setBackgroundColor(Color.argb(220, 16, 19, 25));
+        specialKeyBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        specialKeyBar.setVisibility(View.GONE);
+        addSpecialKey("Esc", 0x1B, 0);
+        addSpecialKey("Tab", 0x09, 0);
+        addModifierKey("Ctrl", 0x02);
+        addModifierKey("Alt", 0x04);
+        addModifierKey("Win", 0x08);
+        addModifierKey("Shift", 0x01);
+        addSpecialKey("←", 0x25, 0);
+        addSpecialKey("↑", 0x26, 0);
+        addSpecialKey("↓", 0x28, 0);
+        addSpecialKey("→", 0x27, 0);
+        addSpecialKey("⌫", 0x08, 0);
+        addSpecialKey("回车", 0x0D, 0);
+        specialKeyBar.addView(overlayButton("收键盘", v -> setKeyboardOpen(false)));
+        HorizontalScrollView specialScroll = new HorizontalScrollView(this);
+        specialScroll.setHorizontalScrollBarEnabled(false);
+        specialScroll.addView(specialKeyBar);
+        specialScroll.setVisibility(View.GONE);
+        specialKeyBar.setTag(specialScroll);
+        root.addView(specialScroll, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM));
+
+        // 键盘捕获视图：不可见，承接系统键盘/中文 IME 上屏文字
+        keyboardCapture = new KeyboardCaptureView(this);
+        keyboardCapture.setFocusable(true);
+        keyboardCapture.setFocusableInTouchMode(true);
+        root.addView(keyboardCapture, new FrameLayout.LayoutParams(1, 1, Gravity.BOTTOM));
+
         setContentView(root);
         hideSystemBars();
+        pokeMenu(); // 菜单先显示，4 秒无操作自动隐藏
         surfaceView.setOnTouchListener(this::onStreamTouch);
 
         if (host == null || sessionUrl == null || riKeyHex == null) {
@@ -308,6 +466,7 @@ public class StreamActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(statsRunnable);
+        handler.removeCallbacks(hideMenuRunnable);
         if (session != null) session.stop(true);
         synchronized (codecLock) {
             releaseCodecLocked();
@@ -317,6 +476,14 @@ public class StreamActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (keyboardOpen) {
+            setKeyboardOpen(false);
+            return;
+        }
+        if (menuPanel != null && ((View) menuPanel.getTag()).getVisibility() == View.VISIBLE) {
+            setMenuVisible(false);
+            return;
+        }
         stopAndFinish(true);
     }
 
@@ -454,6 +621,8 @@ public class StreamActivity extends Activity {
                         if (!firstRendered) {
                             firstRendered = true;
                             appendLog("第一帧已渲染，出画面了");
+                            runOnUiThread(() -> handler.postDelayed(
+                                    () -> setMenuVisible(false), 2000));
                         }
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         android.media.MediaFormat fmt = activeCodec.getOutputFormat();
@@ -528,7 +697,7 @@ public class StreamActivity extends Activity {
     private float lastScrollY;
     private boolean twoFinger;
     private long lastMoveSentMs;
-    private int pendingDx, pendingDy;
+    private float pendingDx, pendingDy;
 
     private boolean onStreamTouch(View view, MotionEvent e) {
         if (session == null) return true;
@@ -536,6 +705,11 @@ public class StreamActivity extends Activity {
         float x = e.getX(), y = e.getY();
         switch (action) {
             case MotionEvent.ACTION_DOWN:
+                // 点屏幕上边缘呼出菜单（不发给电脑）
+                if (y < dp(28)) {
+                    setMenuVisible(true);
+                    return true;
+                }
                 downX = lastX = x; downY = lastY = y;
                 downMs = System.currentTimeMillis();
                 movedFar = false; twoFinger = false;
@@ -560,22 +734,26 @@ public class StreamActivity extends Activity {
                 if (absoluteTouch) {
                     sendAbs(x, y);
                 } else {
-                    pendingDx += Math.round((x - lastX) * 1.6f);
-                    pendingDy += Math.round((y - lastY) * 1.6f);
+                    float speed = MOUSE_SPEEDS[mouseSpeedIdx];
+                    pendingDx += (x - lastX) * speed;
+                    pendingDy += (y - lastY) * speed;
                     long now = System.currentTimeMillis();
-                    if (now - lastMoveSentMs >= 8 && (pendingDx != 0 || pendingDy != 0)) {
-                        session.mouseMoveRel(pendingDx, pendingDy);
-                        pendingDx = 0; pendingDy = 0; lastMoveSentMs = now;
+                    if (now - lastMoveSentMs >= 8
+                            && (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1)) {
+                        int dx = Math.round(pendingDx);
+                        int dy = Math.round(pendingDy);
+                        session.mouseMoveRel(dx, dy);
+                        pendingDx -= dx; pendingDy -= dy; lastMoveSentMs = now;
                     }
                 }
                 lastX = x; lastY = y;
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                if (pendingDx != 0 || pendingDy != 0) {
-                    session.mouseMoveRel(pendingDx, pendingDy);
-                    pendingDx = 0; pendingDy = 0;
+                if (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1) {
+                    session.mouseMoveRel(Math.round(pendingDx), Math.round(pendingDy));
                 }
+                pendingDx = 0; pendingDy = 0;
                 if (leftDown) { session.mouseButton(false, 1); leftDown = false; }
                 long held = System.currentTimeMillis() - downMs;
                 if (!twoFinger && !movedFar && action == MotionEvent.ACTION_UP) {
@@ -653,6 +831,243 @@ public class StreamActivity extends Activity {
                 logScroll.post(() -> logScroll.fullScroll(ScrollView.FOCUS_DOWN));
             }
         });
+    }
+
+
+    // ---------- 菜单显隐 / 键盘 ----------
+
+    private LinearLayout menuRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(6), 0, 0);
+        return row;
+    }
+
+    /** 菜单行按钮等宽，避免长标签溢出屏幕。 */
+    private void equalizeRow(LinearLayout row) {
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View child = row.getChildAt(i);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(8);
+            child.setLayoutParams(lp);
+        }
+    }
+
+    private Button disabledButton(String text) {
+        Button b = overlayButton(text, null);
+        b.setEnabled(false);
+        b.setTextColor(Color.argb(120, 170, 178, 190));
+        b.setBackgroundColor(Color.argb(70, 60, 66, 76));
+        return b;
+    }
+
+    private void setMenuVisible(boolean visible) {
+        runOnUiThread(() -> {
+            View scroll = (View) menuPanel.getTag();
+            scroll.setVisibility(visible ? View.VISIBLE : View.GONE);
+            floatButton.setVisibility(visible ? View.GONE : View.VISIBLE);
+            handler.removeCallbacks(hideMenuRunnable);
+            if (visible) handler.postDelayed(hideMenuRunnable, 4000);
+        });
+    }
+
+    /** 菜单有操作就重置自动隐藏计时。 */
+    private void pokeMenu() {
+        handler.removeCallbacks(hideMenuRunnable);
+        handler.postDelayed(hideMenuRunnable, 4000);
+    }
+
+    private String fpsLabel() {
+        return "帧率:" + getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
+    }
+
+    private String bitrateLabel() {
+        int br = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
+        return br == 0 ? "画质:自动" : "画质:" + (br / 1000) + "M";
+    }
+
+    private void setKeyboardOpen(boolean open) {
+        keyboardOpen = open;
+        specialKeyBar.setVisibility(View.VISIBLE);
+        ((View) specialKeyBar.getTag()).setVisibility(open ? View.VISIBLE : View.GONE);
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (open) {
+            keyboardCapture.requestFocus();
+            imm.showSoftInput(keyboardCapture, InputMethodManager.SHOW_IMPLICIT);
+            appendLog("键盘已打开，输入文字发送到电脑");
+        } else {
+            imm.hideSoftInputFromWindow(keyboardCapture.getWindowToken(), 0);
+            stickyModifiers = 0;
+            refreshModifierButtons();
+            hideSystemBars();
+        }
+    }
+
+    private void addSpecialKey(String label, int vk, int ignored) {
+        specialKeyBar.addView(overlayButton(label, v -> {
+            if (session != null) session.keyTap(vk, stickyModifiers);
+            appendLog("按键 " + label + (stickyModifiers != 0 ? "（修饰=" + stickyModifiers + "）" : ""));
+            stickyModifiers = 0;
+            refreshModifierButtons();
+        }));
+    }
+
+    private void addModifierKey(String label, int flag) {
+        Button b = overlayButton(label, v -> {
+            stickyModifiers ^= flag;
+            refreshModifierButtons();
+        });
+        modifierButtons.put(flag, b);
+        specialKeyBar.addView(b);
+    }
+
+    private void refreshModifierButtons() {
+        for (java.util.Map.Entry<Integer, Button> e : modifierButtons.entrySet()) {
+            boolean on = (stickyModifiers & e.getKey()) != 0;
+            e.getValue().setBackgroundColor(on
+                    ? Color.argb(200, 46, 140, 80) : Color.argb(120, 40, 90, 60));
+        }
+    }
+
+    /** Android KeyEvent 键码 → Windows VK（协议笔记键码表）。找不到返回 0。 */
+    static int androidToVk(int keyCode) {
+        if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) {
+            return 0x41 + (keyCode - KeyEvent.KEYCODE_A);
+        }
+        if (keyCode >= KeyEvent.KEYCODE_0 && keyCode <= KeyEvent.KEYCODE_9) {
+            return 0x30 + (keyCode - KeyEvent.KEYCODE_0);
+        }
+        if (keyCode >= KeyEvent.KEYCODE_F1 && keyCode <= KeyEvent.KEYCODE_F12) {
+            return 0x70 + (keyCode - KeyEvent.KEYCODE_F1);
+        }
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DEL: return 0x08;
+            case KeyEvent.KEYCODE_TAB: return 0x09;
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER: return 0x0D;
+            case KeyEvent.KEYCODE_ESCAPE: return 0x1B;
+            case KeyEvent.KEYCODE_SPACE: return 0x20;
+            case KeyEvent.KEYCODE_PAGE_UP: return 0x21;
+            case KeyEvent.KEYCODE_PAGE_DOWN: return 0x22;
+            case KeyEvent.KEYCODE_MOVE_END: return 0x23;
+            case KeyEvent.KEYCODE_MOVE_HOME: return 0x24;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return 0x25;
+            case KeyEvent.KEYCODE_DPAD_UP: return 0x26;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return 0x27;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return 0x28;
+            case KeyEvent.KEYCODE_INSERT: return 0x2D;
+            case KeyEvent.KEYCODE_FORWARD_DEL: return 0x2E;
+            case KeyEvent.KEYCODE_SHIFT_LEFT: return 0xA0;
+            case KeyEvent.KEYCODE_SHIFT_RIGHT: return 0xA1;
+            case KeyEvent.KEYCODE_CTRL_LEFT: return 0xA2;
+            case KeyEvent.KEYCODE_CTRL_RIGHT: return 0xA3;
+            case KeyEvent.KEYCODE_ALT_LEFT: return 0xA4;
+            case KeyEvent.KEYCODE_ALT_RIGHT: return 0xA5;
+            case KeyEvent.KEYCODE_META_LEFT: return 0x5B;
+            case KeyEvent.KEYCODE_META_RIGHT: return 0x5C;
+            case KeyEvent.KEYCODE_SEMICOLON: return 0xBA;
+            case KeyEvent.KEYCODE_EQUALS: return 0xBB;
+            case KeyEvent.KEYCODE_COMMA: return 0xBC;
+            case KeyEvent.KEYCODE_MINUS: return 0xBD;
+            case KeyEvent.KEYCODE_PERIOD: return 0xBE;
+            case KeyEvent.KEYCODE_SLASH: return 0xBF;
+            case KeyEvent.KEYCODE_GRAVE: return 0xC0;
+            case KeyEvent.KEYCODE_LEFT_BRACKET: return 0xDB;
+            case KeyEvent.KEYCODE_BACKSLASH: return 0xDC;
+            case KeyEvent.KEYCODE_RIGHT_BRACKET: return 0xDD;
+            case KeyEvent.KEYCODE_APOSTROPHE: return 0xDE;
+            case KeyEvent.KEYCODE_CAPS_LOCK: return 0x14;
+            default: return 0;
+        }
+    }
+
+    static int metaToModifiers(KeyEvent e) {
+        int m = 0;
+        if (e.isShiftPressed()) m |= 0x01;
+        if (e.isCtrlPressed()) m |= 0x02;
+        if (e.isAltPressed()) m |= 0x04;
+        if (e.isMetaPressed()) m |= 0x08;
+        return m;
+    }
+
+    /** 承接系统键盘：IME 上屏文字走 UTF8_TEXT，退格/回车等走键盘包。 */
+    private class KeyboardCaptureView extends View {
+        KeyboardCaptureView(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean onCheckIsTextEditor() {
+            return true;
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                    | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+            return new BaseInputConnection(this, false) {
+                @Override
+                public boolean commitText(CharSequence text, int newCursorPosition) {
+                    if (session != null && text != null && text.length() > 0) {
+                        // 单个换行按回车键发，其余整段 UTF8（含中文上屏）
+                        if (text.length() == 1 && text.charAt(0) == '\n') {
+                            session.keyTap(0x0D, stickyModifiers);
+                            stickyModifiers = 0;
+                            refreshModifierButtons();
+                        } else {
+                            session.sendUtf8Text(text.toString());
+                        }
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                    if (session != null) {
+                        for (int i = 0; i < beforeLength; i++) session.keyTap(0x08, 0);
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean sendKeyEvent(KeyEvent event) {
+                    int vk = androidToVk(event.getKeyCode());
+                    if (vk != 0 && session != null) {
+                        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                            session.keyEvent(vk, true, metaToModifiers(event) | stickyModifiers);
+                        } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                            session.keyEvent(vk, false, metaToModifiers(event));
+                        }
+                        return true;
+                    }
+                    return super.sendKeyEvent(event);
+                }
+            };
+        }
+
+        @Override
+        public boolean onKeyDown(int keyCode, KeyEvent event) {
+            int vk = androidToVk(keyCode);
+            if (vk != 0 && session != null) {
+                session.keyEvent(vk, true, metaToModifiers(event) | stickyModifiers);
+                return true;
+            }
+            return super.onKeyDown(keyCode, event);
+        }
+
+        @Override
+        public boolean onKeyUp(int keyCode, KeyEvent event) {
+            int vk = androidToVk(keyCode);
+            if (vk != 0 && session != null) {
+                session.keyEvent(vk, false, metaToModifiers(event));
+                return true;
+            }
+            return super.onKeyUp(keyCode, event);
+        }
     }
 
     private Button overlayButton(String text, View.OnClickListener listener) {
