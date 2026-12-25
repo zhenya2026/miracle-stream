@@ -60,6 +60,11 @@ final class GamepadOverlay extends View {
     private static final String[] SKIN_KEYS = {"xbox", "ps", "switch"};
     private int skin = SKIN_XBOX;
 
+    // 外观设置（保存）：按钮颜色（0=跟随皮肤）、透明度 0.2..1、立体深度 0..1
+    private int btnColor;
+    private float btnAlpha = 1f;
+    private float btnDepth = 0.5f;
+
     private static final class Control {
         final String id;
         String label;           // 随皮肤变（ABXY/△○✕□/L1 等）
@@ -130,6 +135,9 @@ final class GamepadOverlay extends View {
         add("rstick", "R", Kind.STICK, 0, false, 0.70f, 0.84f);
         add("l3", "L3", Kind.BUTTON, BTN_L3, true, 0.265f, 0.92f);
         add("r3", "R3", Kind.BUTTON, BTN_R3, false, 0.805f, 0.92f);
+        btnColor = prefs.getInt("btnColor", 0);
+        btnAlpha = clamp(prefs.getFloat("btnAlpha", 1f), 0.2f, 1f);
+        btnDepth = clamp(prefs.getFloat("btnDepth", 0.5f), 0f, 1f);
         skin = prefs.getInt("skin", SKIN_XBOX);
         if (skin < SKIN_XBOX || skin > SKIN_SWITCH) skin = SKIN_XBOX;
         applySkinDefaults();
@@ -186,6 +194,31 @@ final class GamepadOverlay extends View {
 
     String skinName() {
         return SKIN_NAMES[skin];
+    }
+
+    int btnColor() { return btnColor; }
+    float btnAlpha() { return btnAlpha; }
+    float btnDepth() { return btnDepth; }
+
+    /** 外观设置保存并立即生效。color=0 跟随皮肤配色。 */
+    void setAppearance(int color, float alpha, float depth) {
+        btnColor = color;
+        btnAlpha = clamp(alpha, 0.2f, 1f);
+        btnDepth = clamp(depth, 0f, 1f);
+        prefs.edit().putInt("btnColor", btnColor)
+                .putFloat("btnAlpha", btnAlpha)
+                .putFloat("btnDepth", btnDepth).apply();
+        invalidate();
+    }
+
+    /** 实际标识色：用户选了颜色就用用户的，没选跟随皮肤。 */
+    private int accentOf(Control c) {
+        return btnColor != 0 ? btnColor : c.accent;
+    }
+
+    /** 按透明度设置缩放 alpha。 */
+    private int scaledAlpha(int alpha) {
+        return Math.round(alpha * btnAlpha);
     }
 
     /** 切皮肤：保存选择，换命名/配色/默认布局，载入该皮肤自己保存的拖拽位置。 */
@@ -568,57 +601,54 @@ final class GamepadOverlay extends View {
             switch (c.kind) {
                 case STICK: {
                     paint.setStyle(Paint.Style.FILL);
-                    paint.setColor(Color.argb(70, 255, 255, 255));
+                    paint.setColor(Color.argb(scaledAlpha(70), 255, 255, 255));
                     canvas.drawCircle(x, y, r, paint);
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(2f);
-                    paint.setColor(Color.argb(160, 255, 255, 255));
+                    paint.setColor(Color.argb(scaledAlpha(160), 255, 255, 255));
                     canvas.drawCircle(x, y, r, paint);
                     float kx = x + c.knobX * r * 0.62f;
                     float ky = y + c.knobY * r * 0.62f;
-                    paint.setStyle(Paint.Style.FILL);
-                    paint.setColor(c.pressed
-                            ? withAlpha(c.accent, 220)
-                            : Color.argb(150, 230, 235, 240));
-                    canvas.drawCircle(kx, ky, r * 0.42f, paint);
+                    drawButtonFace(canvas, kx, ky, r * 0.42f,
+                            c.pressed ? accentOf(c) : Color.rgb(230, 235, 240),
+                            c.pressed);
                     drawLabel(canvas, c.label, kx, ky, r * 0.42f);
                     break;
                 }
                 case TRIGGER: {
                     // 竖胶囊 + 深度填充
                     paint.setStyle(Paint.Style.FILL);
-                    paint.setColor(Color.argb(80, 255, 255, 255));
+                    paint.setColor(Color.argb(scaledAlpha(80), 255, 255, 255));
                     canvas.drawRoundRect(x - r * 0.85f, y - r, x + r * 0.85f, y + r,
                             r * 0.5f, r * 0.5f, paint);
                     if (c.value > 0f) {
-                        paint.setColor(withAlpha(c.accent, 210));
+                        paint.setColor(withAlpha(accentOf(c), scaledAlpha(210)));
                         float top = y + r - 2f * r * c.value;
                         canvas.drawRoundRect(x - r * 0.85f, top, x + r * 0.85f, y + r,
                                 r * 0.5f, r * 0.5f, paint);
                     }
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(2f);
-                    paint.setColor(Color.argb(170, 255, 255, 255));
+                    paint.setColor(Color.argb(scaledAlpha(170), 255, 255, 255));
                     canvas.drawRoundRect(x - r * 0.85f, y - r, x + r * 0.85f, y + r,
                             r * 0.5f, r * 0.5f, paint);
                     drawLabel(canvas, c.label, x, y, r * 0.7f);
                     break;
                 }
                 default: {
-                    paint.setStyle(Paint.Style.FILL);
-                    paint.setColor(c.pressed
-                            ? withAlpha(c.accent, 225)
-                            : Color.argb(95, 30, 36, 44));
-                    canvas.drawCircle(x, y, r, paint);
+                    drawButtonFace(canvas, x, y, r,
+                            c.pressed ? accentOf(c) : Color.rgb(30, 36, 44),
+                            c.pressed);
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(editMode ? 3f : 2f);
                     paint.setColor(editMode
                             ? Color.argb(230, 255, 200, 60)
-                            : withAlpha(c.accent, 190));
+                            : withAlpha(accentOf(c), scaledAlpha(190)));
                     canvas.drawCircle(x, y, r, paint);
                     if (!c.pressed && isFaceButton(c)) {
                         paint.setStyle(Paint.Style.FILL);
-                        paint.setColor(withAlpha(c.accent, 255));
+                        paint.setColor(withAlpha(accentOf(c),
+                                Math.max(120, scaledAlpha(255))));
                         paint.setTextAlign(Paint.Align.CENTER);
                         paint.setTextSize(r * 0.72f);
                         Paint.FontMetrics fm2 = paint.getFontMetrics();
@@ -631,6 +661,39 @@ final class GamepadOverlay extends View {
                 }
             }
         }
+    }
+
+    /**
+     * 好看的按钮面：底部投影（深度越大投影越深）+ 主色圆 + 顶部高光，
+     * 按下时高光减弱、整体下沉，模拟真实按键。透明度设置统一缩放。
+     */
+    private void drawButtonFace(Canvas canvas, float x, float y, float r,
+                                int baseColor, boolean pressed) {
+        float depthPx = r * 0.16f * btnDepth;
+        float sink = pressed ? depthPx * 0.7f : 0f;
+        // 投影
+        if (btnDepth > 0.02f) {
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(Color.argb(scaledAlpha(pressed ? 60 : 110), 0, 0, 0));
+            canvas.drawCircle(x, y + depthPx, r, paint);
+        }
+        // 主色（按下时略暗）
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(withAlpha(pressed ? shade(baseColor, 0.82f) : baseColor,
+                scaledAlpha(pressed ? 235 : 200)));
+        canvas.drawCircle(x, y + sink, r, paint);
+        // 顶部高光（立体感来源，深度越大越亮）
+        if (btnDepth > 0.02f) {
+            int hiAlpha = scaledAlpha(Math.round((pressed ? 40 : 90) * btnDepth));
+            paint.setColor(Color.argb(hiAlpha, 255, 255, 255));
+            canvas.drawCircle(x - r * 0.28f, y + sink - r * 0.34f, r * 0.52f, paint);
+        }
+    }
+
+    private static int shade(int color, float factor) {
+        return Color.rgb(Math.round(Color.red(color) * factor),
+                Math.round(Color.green(color) * factor),
+                Math.round(Color.blue(color) * factor));
     }
 
     private void drawTopButton(Canvas canvas, float cx, float cy, String text) {

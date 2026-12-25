@@ -13,6 +13,7 @@ import android.os.Environment;
 import android.provider.OpenableColumns;
 import android.widget.EditText;
 import android.widget.ProgressBar;
+import android.widget.SeekBar;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -341,6 +342,11 @@ public class StreamActivity extends Activity {
             pokeMenu();
         });
         row1.addView(skinButton);
+        row1.addView(overlayButton(gsMode ? "手柄外观✕" : "手柄外观", v -> {
+            if (gsUnsupported("手柄外观")) return;
+            setMenuVisible(false);
+            showGamepadAppearanceDialog();
+        }));
         row1.addView(overlayButton("⌨ 键盘", v -> {
             setMenuVisible(false);
             setKeyboardOpen(!keyboardOpen);
@@ -1298,6 +1304,111 @@ public class StreamActivity extends Activity {
     }
 
     // ---------- 文件互传 ----------
+
+    /** 手柄外观：按钮颜色 / 透明度 / 立体深度，拖动即时预览并保存；
+     *  键位位置在「手柄按键」编辑模式里拖拽挪动。 */
+    private void showGamepadAppearanceDialog() {
+        final String[] colorNames = {"跟随皮肤", "绿色", "蓝色", "红色", "紫色", "橙色", "白色"};
+        final int[] colorValues = {0, Color.rgb(46, 204, 113), Color.rgb(52, 120, 246),
+                Color.rgb(235, 70, 70), Color.rgb(160, 90, 240),
+                Color.rgb(245, 150, 40), Color.rgb(235, 238, 242)};
+        int curColor = gamepadOverlay.btnColor();
+        int colorIdx = 0;
+        for (int i = 0; i < colorValues.length; i++) {
+            if (colorValues[i] == curColor) colorIdx = i;
+        }
+        final int[] chosenColor = {colorIdx};
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        box.setPadding(pad, dp(8), pad, 0);
+
+        TextView colorLabel = new TextView(this);
+        colorLabel.setText("按钮颜色：" + colorNames[colorIdx]);
+        colorLabel.setTextSize(15);
+        box.addView(colorLabel);
+        LinearLayout colorRow = new LinearLayout(this);
+        colorRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < colorNames.length; i++) {
+            final int idx = i;
+            Button b = new Button(this);
+            b.setText(colorNames[i]);
+            b.setTextSize(12);
+            b.setAllCaps(false);
+            b.setOnClickListener(v -> {
+                chosenColor[0] = idx;
+                colorLabel.setText("按钮颜色：" + colorNames[idx]);
+                applyAppearance(colorValues[idx], -1, -1);
+            });
+            colorRow.addView(b, new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        box.addView(colorRow);
+
+        TextView alphaLabel = new TextView(this);
+        alphaLabel.setTextSize(15);
+        box.addView(alphaLabel);
+        SeekBar alphaBar = new SeekBar(this);
+        alphaBar.setMax(80); // 20%..100%
+        alphaBar.setProgress(Math.round(gamepadOverlay.btnAlpha() * 100) - 20);
+        alphaLabel.setText("透明度：" + (alphaBar.getProgress() + 20) + "%");
+        alphaBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                alphaLabel.setText("透明度：" + (progress + 20) + "%");
+                if (fromUser) applyAppearance(-1, (progress + 20) / 100f, -1);
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStopTrackingTouch(SeekBar bar) { }
+        });
+        box.addView(alphaBar);
+
+        TextView depthLabel = new TextView(this);
+        depthLabel.setTextSize(15);
+        box.addView(depthLabel);
+        SeekBar depthBar = new SeekBar(this);
+        depthBar.setMax(100);
+        depthBar.setProgress(Math.round(gamepadOverlay.btnDepth() * 100));
+        depthLabel.setText("立体深度：" + depthBar.getProgress() + "%");
+        depthBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                depthLabel.setText("立体深度：" + progress + "%");
+                if (fromUser) applyAppearance(-1, -1, progress / 100f);
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStopTrackingTouch(SeekBar bar) { }
+        });
+        box.addView(depthBar);
+
+        TextView hint = new TextView(this);
+        hint.setText("键位位置：菜单「手柄按键」进入编辑模式，拖动任意按键挪位置，松手自动保存。");
+        hint.setTextSize(13);
+        box.addView(hint);
+
+        // 预览：切到手柄模式让覆盖层露出来（菜单已收起）
+        setInputMode(MODE_GAMEPAD);
+        new AlertDialog.Builder(this)
+                .setTitle("手柄外观（" + gamepadOverlay.skinName() + " 皮肤）")
+                .setView(box)
+                .setPositiveButton("完成", null)
+                .setNeutralButton("拖拽挪键位", (d, w) -> {
+                    gamepadOverlay.setEditMode(true);
+                    floatButton.setVisibility(View.GONE);
+                    Toast.makeText(this, "拖动按键改位置，点右上「完成」保存",
+                            Toast.LENGTH_LONG).show();
+                })
+                .show();
+    }
+
+    /** color=-1/alpha<0/depth<0 表示该项不变。 */
+    private void applyAppearance(int color, float alpha, float depth) {
+        gamepadOverlay.setAppearance(
+                color >= 0 || color == 0 ? color : gamepadOverlay.btnColor(),
+                alpha >= 0 ? alpha : gamepadOverlay.btnAlpha(),
+                depth >= 0 ? depth : gamepadOverlay.btnDepth());
+    }
 
     private void showFileDialog() {
         if (!ensureHelper()) return;

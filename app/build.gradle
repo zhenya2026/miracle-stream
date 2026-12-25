@@ -10,8 +10,8 @@ android {
         applicationId 'com.miracle.stream'
         minSdk 26
         targetSdk 34
-        versionCode 14
-        versionName '1.4-file-skin'
+        versionCode 15
+        versionName '1.5-gamepad-look'
     }
 
     signingConfigs {
