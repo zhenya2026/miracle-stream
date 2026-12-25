@@ -70,6 +70,13 @@ final class VideoReceiver {
     private long highestFrameSeen = -1;
     private long lastDropLogMs;
     private long lastBadPacketLogMs;
+    // 每秒统计日志的增量基线
+    private long lastStatsMs;
+    private long statsPackets;
+    private long statsFrames;
+    private long statsDropped;
+    private long statsBytes;
+    private boolean firstPacketLogged;
 
     private static final class Block {
         int dataShards = -1;
@@ -186,12 +193,14 @@ final class VideoReceiver {
 
     private void recvLoop() {
         byte[] buf = new byte[MAX_PACKET];
+        lastStatsMs = System.currentTimeMillis();
         while (running) {
             DatagramPacket packet = new DatagramPacket(buf, buf.length);
             try {
                 socket.receive(packet);
             } catch (SocketTimeoutException e) {
                 pruneStaleFrames();
+                logStatsIfDue();
                 continue;
             } catch (Exception e) {
                 if (running) logger.log("video 收包异常: " + e);
@@ -199,12 +208,39 @@ final class VideoReceiver {
             }
             packets++;
             bytesIn += packet.getLength();
+            if (!firstPacketLogged) {
+                firstPacketLogged = true;
+                logger.log("video 收到第一个视频包 " + packet.getLength() + " 字节");
+            }
             try {
                 onPacket(packet.getData(), packet.getOffset(), packet.getLength());
             } catch (Exception e) {
                 logBadPacket("处理包异常: " + e);
             }
+            logStatsIfDue();
         }
+    }
+
+    /** 每秒一行统计：定位黑屏卡在哪层（包=0 主机没推/端口不对，包涨帧=0 组帧问题）。 */
+    private void logStatsIfDue() {
+        long now = System.currentTimeMillis();
+        long elapsed = now - lastStatsMs;
+        if (elapsed < 1000) return;
+        long dPackets = packets - statsPackets;
+        long dFrames = framesComplete - statsFrames;
+        long dDropped = framesDropped - statsDropped;
+        long dBytes = bytesIn - statsBytes;
+        lastStatsMs = now;
+        statsPackets = packets;
+        statsFrames = framesComplete;
+        statsDropped = framesDropped;
+        statsBytes = bytesIn;
+        double secs = elapsed / 1000.0;
+        logger.log(String.format(java.util.Locale.US,
+                "video 统计 包=%d(+%.0f/s) 帧=%d fps=%.0f 丢帧=%d(+%d) parity=%d 码率=%.1fMbps 待组帧=%d",
+                packets, dPackets / secs, framesComplete, dFrames / secs,
+                framesDropped, dDropped, parityPackets,
+                dBytes * 8.0 / secs / 1_000_000.0, pending.size()));
     }
 
     private void onPacket(byte[] data, int off, int len) throws Exception {

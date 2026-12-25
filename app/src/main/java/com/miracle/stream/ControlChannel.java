@@ -11,13 +11,19 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 
 /**
  * 控制通道（阶段1）：纯 Java 最小 ENet 子集 + GameStream 控制消息加密信封。
  * 依据社区公开协议笔记附录 D 实现，不含 Moonlight/阿西西代码。
  *
- * ENet（全部大端）：包头 peerID BE16（0x8000=sentTime 标志，置位时跟 BE16 sentTime），
+ * ENet（全部大端）：包头 peerID BE16（0x8000=sentTime 标志，置位时跟 BE16 sentTime；
+ * bits13:12 = outgoingSessionID，VERIFY 后必须带上，主机按 incomingSessionID 校验，
+ * 不带/带错整包被丢弃且不回 ACK——真机日志已证），
  * 命令头 [command u8（0x80=需 ACK）][channel u8][reliableSeq BE16]。
+ * 所有发送（ACK/保活/重传/IDR/输入）统一进发送队列，由专用发送线程 socket.send，
+ * 任何线程（含 UI 主线程）调用本类发送接口都不会触发 NetworkOnMainThreadException。
  * 流程：CONNECT（命令2|0x80，channel 0xFF，头 peerID 0xFFF|sentTime，data=
  * X-SS-Connect-Data）→ 收 VERIFY_CONNECT 采纳 peerID/session 并 ACK → 之后 ACK
  * 所有带 ACK 标志的命令、500ms ENet PING、可靠发送 + 简单重传（未 ACK 500ms 重发，
@@ -75,8 +81,14 @@ final class ControlChannel {
     private volatile boolean running;
     private volatile boolean connected;
     private Thread thread;
+    private Thread senderThread;
+    /** 发送队列：任务在发送线程执行（组信封/分配序号/socket.send 全串行）。 */
+    private final BlockingQueue<Runnable> outQueue = new LinkedBlockingQueue<>();
+    private static final Runnable POISON = () -> { };
 
     private int peerId = PEER_ID_NONE;
+    private volatile int outgoingSessionId; // VERIFY 的 outgoingSessionID，写进包头 bits13:12
+    private volatile int incomingSessionId;
     private final int connectId = new SecureRandom().nextInt();
     private long envelopeSeq; // 控制信封序号，从 0
     private boolean startSent;
@@ -92,6 +104,11 @@ final class ControlChannel {
     private int connectAttempts;
     private long lastEnetPingMs;
     private long lastControlPingMs;
+    // 日志限流
+    private long lastAbandonLogMs;
+    private int abandonedSinceLog;
+    private long lastSendFailLogMs;
+    private long acksReceived;
 
     private static final class Pending {
         final int channel;
@@ -129,6 +146,9 @@ final class ControlChannel {
         socket.setSoTimeout(50);
         hostAddr = InetAddress.getByName(host);
         running = true;
+        senderThread = new Thread(this::senderLoop, "control-send");
+        senderThread.setDaemon(true);
+        senderThread.start();
         thread = new Thread(this::runLoop, "control-enet");
         thread.setDaemon(true);
         thread.start();
@@ -138,30 +158,78 @@ final class ControlChannel {
 
     void stop() {
         boolean wasConnected = connected;
-        running = false;
         connected = false;
         if (wasConnected && socket != null) {
-            try {
+            // DISCONNECT 也走发送队列，保证在关 socket 前发出；本方法可从 UI 线程调
+            enqueue(() -> {
                 byte[] cmd = new byte[8];
                 cmd[0] = CMD_DISCONNECT;
                 cmd[1] = (byte) CHANNEL_NONE;
-                sendPacket(new byte[][]{cmd});
-            } catch (Exception ignored) {
-                // 退出路径，失败无所谓，主机靠超时也会回收
-            }
+                try {
+                    sendPacketNow(new byte[][]{cmd});
+                } catch (Exception ignored) {
+                    // 退出路径，失败无所谓，主机靠超时也会回收
+                }
+            });
         }
-        if (socket != null) socket.close();
+        running = false;
+        outQueue.offer(POISON);
         if (thread != null) thread.interrupt();
+        // 等发送线程把队列（含 DISCONNECT）发完再关 socket，最多等 500ms
+        Thread closer = new Thread(() -> {
+            try {
+                if (senderThread != null) senderThread.join(500);
+            } catch (InterruptedException ignored) {
+            }
+            if (socket != null) socket.close();
+        }, "control-close");
+        closer.setDaemon(true);
+        closer.start();
     }
 
-    /** 请求 IDR 关键帧（丢帧/等首帧时用，上层限频）。 */
+    /** 请求 IDR 关键帧（丢帧/等首帧时用，上层限频）。任意线程可调。 */
     void requestIdr() {
         if (!connected) return;
-        try {
-            sendControlMessage(0x0302, new byte[2], 1);
-            logger.log("control 已请求 IDR");
-        } catch (Exception e) {
-            logger.log("control 请求 IDR 失败: " + e);
+        enqueue(() -> {
+            try {
+                doSendControlMessage(0x0302, new byte[2], 1);
+                logger.log("control 已请求 IDR");
+            } catch (Exception e) {
+                logSendFailure("请求 IDR", e);
+            }
+        });
+    }
+
+    // ---------- 发送队列（唯一 socket.send 出口） ----------
+
+    private void enqueue(Runnable task) {
+        if (running) outQueue.offer(task);
+    }
+
+    private void senderLoop() {
+        while (true) {
+            Runnable task;
+            try {
+                task = outQueue.take();
+            } catch (InterruptedException e) {
+                break;
+            }
+            if (task == POISON) break;
+            try {
+                task.run();
+            } catch (Exception e) {
+                logSendFailure("发送", e);
+            }
+        }
+        // 排空残留，避免 stop 后任务堆积（新会话是新实例，无影响）
+        outQueue.clear();
+    }
+
+    private void logSendFailure(String what, Exception e) {
+        long now = System.currentTimeMillis();
+        if (now - lastSendFailLogMs >= 1000) {
+            lastSendFailLogMs = now;
+            logger.log("control " + what + "失败: " + e);
         }
     }
 
@@ -194,7 +262,7 @@ final class ControlChannel {
             if (now - lastConnectSentMs >= 500) {
                 lastConnectSentMs = now;
                 connectAttempts++;
-                sendPacket(new byte[][]{buildConnectCommand()});
+                enqueuePacket(new byte[][]{buildConnectCommand()});
                 if (connectAttempts == 1 || connectAttempts % 10 == 0) {
                     logger.log("control 发送 CONNECT 第" + connectAttempts + "次");
                 }
@@ -209,7 +277,7 @@ final class ControlChannel {
         if (now - lastEnetPingMs >= 500) {
             lastEnetPingMs = now;
             byte[] ping = {(byte) (CMD_PING | FLAG_ACK), (byte) CHANNEL_NONE, 0, 0};
-            sendPacket(new byte[][]{ping});
+            enqueuePacket(new byte[][]{ping});
         }
         if (startSent && now - lastControlPingMs >= 100) {
             lastControlPingMs = now;
@@ -226,8 +294,14 @@ final class ControlChannel {
                 Pending p = it.next().getValue();
                 if (now - p.lastSentMs >= 500) {
                     if (p.retries >= 10) {
-                        logger.log("control 可靠消息放弃重传 channel=" + p.channel
-                                + " seq=" + p.seq);
+                        abandonedSinceLog++;
+                        if (now - lastAbandonLogMs >= 5000) {
+                            lastAbandonLogMs = now;
+                            logger.log("control 可靠消息放弃重传（近5秒共"
+                                    + abandonedSinceLog + "条，最近 channel=" + p.channel
+                                    + " seq=" + p.seq + "，累计收到ACK=" + acksReceived + "）");
+                            abandonedSinceLog = 0;
+                        }
                         it.remove();
                     } else {
                         p.retries++;
@@ -239,7 +313,7 @@ final class ControlChannel {
         }
         for (Pending p : resend) {
             try {
-                sendPacket(new byte[][]{p.command});
+                enqueuePacket(new byte[][]{p.command});
             } catch (Exception e) {
                 logger.log("control 重传失败: " + e);
             }
@@ -280,6 +354,10 @@ final class ControlChannel {
                     int ackedSeq = Crypto.be16(data, pos + 4);
                     synchronized (pending) {
                         pending.remove(channel * 65536 + ackedSeq);
+                    }
+                    if (++acksReceived == 1) {
+                        logger.log("control 收到第一个 ACK channel=" + channel
+                                + " seq=" + ackedSeq + "（主机已确认，通道通了）");
                     }
                     break;
                 }
@@ -334,7 +412,7 @@ final class ControlChannel {
         }
 
         if (!acks.isEmpty()) {
-            sendPacket(acks.toArray(new byte[0][]));
+            enqueuePacket(acks.toArray(new byte[0][]));
         }
         // ENet 主机在收到 VERIFY 的 ACK 前可能丢弃其他命令，Start 必须排在 ACK 之后
         if (pendingStart) {
@@ -385,6 +463,8 @@ final class ControlChannel {
         long window = Crypto.be32(data, pos + 12);
         long channelCount = Crypto.be32(data, pos + 16);
         peerId = newPeerId;
+        incomingSessionId = incomingSession;
+        outgoingSessionId = outgoingSession; // 之后所有包头带此 session 位（含 VERIFY 的 ACK）
         if (connected) return; // 重复 VERIFY（我们的 ACK 丢了），只回 ACK 不重发 Start
         connected = true;
         logger.log("control VERIFY_CONNECT peerID=" + peerId
@@ -395,7 +475,18 @@ final class ControlChannel {
 
     // ---------- 控制消息信封 ----------
 
-    void sendControlMessage(int type, byte[] payload, int channel) throws Exception {
+    /** 任意线程可调：入队后由发送线程组信封并发出（信封序号/可靠序号全串行）。 */
+    void sendControlMessage(int type, byte[] payload, int channel) {
+        enqueue(() -> {
+            try {
+                doSendControlMessage(type, payload, channel);
+            } catch (Exception e) {
+                logSendFailure("发送控制消息 type=0x" + Integer.toHexString(type), e);
+            }
+        });
+    }
+
+    private void doSendControlMessage(int type, byte[] payload, int channel) throws Exception {
         byte[] envelope;
         if (encryptionEnabled) {
             long seq = envelopeSeq++;
@@ -474,7 +565,7 @@ final class ControlChannel {
             pending.put(channel * 65536 + seq,
                     new Pending(channel, seq, cmd, System.currentTimeMillis()));
         }
-        sendPacket(new byte[][]{cmd});
+        sendPacketNow(new byte[][]{cmd}); // 已在发送线程
     }
 
     private byte[] buildConnectCommand() {
@@ -483,8 +574,8 @@ final class ControlChannel {
         cmd[1] = (byte) CHANNEL_NONE;
         Crypto.putBe16(cmd, 2, 1); // channel 0xFF 的可靠序号
         Crypto.putBe16(cmd, 4, 0); // outgoingPeerID
-        cmd[6] = 0; // incomingSessionID
-        cmd[7] = 0; // outgoingSessionID
+        cmd[6] = (byte) 0xFF; // incomingSessionID：0xFF=无既有会话，主机据此分配
+        cmd[7] = (byte) 0xFF; // outgoingSessionID 同上，VERIFY 里回分配结果
         Crypto.putBe32(cmd, 8, MTU);
         Crypto.putBe32(cmd, 12, 65536); // windowSize
         Crypto.putBe32(cmd, 16, CHANNEL_COUNT);
@@ -502,16 +593,32 @@ final class ControlChannel {
         byte[] cmd = new byte[8];
         cmd[0] = CMD_ACK;
         cmd[1] = (byte) channel;
-        Crypto.putBe16(cmd, 2, 0);
+        Crypto.putBe16(cmd, 2, ackedSeq); // ENet 的 ACK 命令头可靠序号=被确认序号
         Crypto.putBe16(cmd, 4, ackedSeq);
         Crypto.putBe16(cmd, 6, ackedSentTime);
         return cmd;
     }
 
-    private void sendPacket(byte[][] commands) throws Exception {
+    /** 入队发送（任意线程可调）；包头在发送时组装，确保用最新 peerId/session。 */
+    private void enqueuePacket(byte[][] commands) {
+        enqueue(() -> {
+            try {
+                sendPacketNow(commands);
+            } catch (Exception e) {
+                logSendFailure("发送", e);
+            }
+        });
+    }
+
+    /** 仅发送线程调用：组 ENet 包头并 socket.send。 */
+    private void sendPacketNow(byte[][] commands) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] header = new byte[4];
-        Crypto.putBe16(header, 0, (peerId & 0xFFF) | 0x8000);
+        // peerID(12bit) | outgoingSessionID<<12 | sentTime 标志。
+        // CONNECT 时 peerId=0xFFF（session 位自然为 3，主机走 peer==NULL 路径不校验）；
+        // VERIFY 后 session 位必须等于主机分配的 outgoingSessionID，否则主机整包丢弃。
+        Crypto.putBe16(header, 0, (peerId & 0xFFF)
+                | ((outgoingSessionId & 0x3) << 12) | 0x8000);
         Crypto.putBe16(header, 2, (int) ((System.nanoTime() / 1000000L) & 0xFFFF));
         out.write(header, 0, 4);
         for (byte[] cmd : commands) out.write(cmd, 0, cmd.length);
