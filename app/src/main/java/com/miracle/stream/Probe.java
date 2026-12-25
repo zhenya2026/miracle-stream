@@ -85,8 +85,10 @@ final class Probe {
             serverCert = Certs.parsePem(new String(readAll(serverCertFile), StandardCharsets.UTF_8));
         }
         logger.log("客户端身份就绪 uniqueid=" + uniqueId
-                + " 证书签名长度=" + Certs.signatureBytes(identity.certDer).length
-                + (serverCert != null ? " 已存主机证书" : " 无已存主机证书"));
+                + " 客户端证书指纹=" + hex(sha256(identity.certDer)).substring(0, 16)
+                + " 配对状态=" + (serverCert != null
+                        ? "已配对（主机证书指纹=" + hex(sha256(serverCert.getEncoded())).substring(0, 16) + "，直接连接不输PIN）"
+                        : "未配对（无已存主机证书，需输PIN）"));
     }
 
     /** 是否已有配对保存的主机证书。有则认已配对，applist 失败只报网络/主机问题。 */
@@ -211,7 +213,13 @@ final class Probe {
             throw new IllegalStateException("阶段5 TLS 验证失败，配对作废: " + e.getMessage(), e);
         }
         writeAll(new File(dir, "server-cert.pem"), serverPem.getBytes(StandardCharsets.UTF_8));
-        logger.log("阶段5 TLS 双向证书验证通过，配对完成，主机证书已保存");
+        // 落盘回读校验：读不回来就当场报错，绝不假装配对成功下次又输PIN
+        X509Certificate reread = Certs.parsePem(new String(
+                readAll(new File(dir, "server-cert.pem")), StandardCharsets.UTF_8));
+        if (!Arrays.equals(reread.getEncoded(), serverCert.getEncoded())) {
+            throw new IllegalStateException("主机证书落盘回读不一致，配对未保存");
+        }
+        logger.log("阶段5 TLS 双向证书验证通过，配对完成，主机证书已落盘回读校验（以后直接连接，不再输PIN）");
     }
 
     // ---------- applist / launch / cancel（TLS） ----------
@@ -253,7 +261,7 @@ final class Probe {
         }
     }
 
-    SessionParams launch(String appId) throws Exception {
+    SessionParams launch(String appId, int fps) throws Exception {
         byte[] riKey = new byte[16];
         byte[] riIvHead = new byte[4];
         random.nextBytes(riKey);
@@ -262,10 +270,10 @@ final class Probe {
                 | ((riIvHead[2] & 0xFF) << 8) | (riIvHead[3] & 0xFF);
         boolean busy = serverState.endsWith("_SERVER_BUSY") && !"0".equals(currentGame.trim());
         String verb = busy ? "resume" : "launch";
-        logger.log("启动会话 " + verb + " appid=" + appId + " mode=2340x1080x60 rikeyid=" + riKeyId);
+        logger.log("启动会话 " + verb + " appid=" + appId + " mode=2340x1080x" + fps + " rikeyid=" + riKeyId);
         String body = httpGetRetry(() -> "https://" + host + ":" + httpsPort + "/" + verb + "?" + baseParams()
                 + "&appid=" + appId
-                + "&mode=2340x1080x60"
+                + "&mode=2340x1080x" + fps
                 + "&additionalStates=1&sops=1"
                 + "&rikey=" + hex(riKey)
                 + "&rikeyid=" + riKeyId
@@ -505,8 +513,19 @@ final class Probe {
     }
 
     private static void writeAll(File file, byte[] data) throws Exception {
-        try (FileOutputStream out = new FileOutputStream(file)) {
+        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(data);
+            out.flush();
+            out.getFD().sync();
+        }
+        if (!tmp.renameTo(file)) {
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                out.write(data);
+                out.flush();
+                out.getFD().sync();
+            }
+            tmp.delete();
         }
     }
 }

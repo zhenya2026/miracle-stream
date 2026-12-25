@@ -45,8 +45,8 @@ final class Rtsp {
 
     private static final int WIDTH = 2340;
     private static final int HEIGHT = 1080;
-    private static final int FPS = 60;
-    private static final int BITRATE_KBPS = 20000;
+    private final int fps;
+    private final int bitrateKbps;
 
     private final String host;
     private final int port;
@@ -60,7 +60,10 @@ final class Rtsp {
     private int recvSeqExpected = 1;
     private String sessionId;
 
-    Rtsp(String sessionUrl, String fallbackHost, byte[] riKey, Probe.Logger logger) {
+    Rtsp(String sessionUrl, String fallbackHost, byte[] riKey, Probe.Logger logger,
+         int fps, int bitrateKbps) {
+        this.fps = fps;
+        this.bitrateKbps = bitrateKbps;
         this.riKey = riKey;
         this.logger = logger;
         String scheme = "rtspenc";
@@ -141,7 +144,7 @@ final class Rtsp {
                 + " audioPing=" + result.audioPingPayload);
 
         String sdp = buildSdp(result.encryptionEnabled);
-        logger.log("ANNOUNCE SDP " + sdp.getBytes(StandardCharsets.US_ASCII).length + " 字节");
+        logger.log("ANNOUNCE SDP " + sdp.getBytes(StandardCharsets.US_ASCII).length + " 字节 请求画面=" + WIDTH + "x" + HEIGHT + "x" + fps + " 码率=" + bitrateKbps + "Kbps");
         request("ANNOUNCE", "streamid=control/13/0",
                 new String[]{"Content-Type: application/sdp",
                         "Content-Length: " + sdp.getBytes(StandardCharsets.US_ASCII).length},
@@ -172,9 +175,10 @@ final class Rtsp {
         attr(sb, "x-nv-video[0].packetSize", videoEncrypted ? 1360 : 1392);
         attr(sb, "x-nv-video[0].clientViewportWd", WIDTH);
         attr(sb, "x-nv-video[0].clientViewportHt", HEIGHT);
-        attr(sb, "x-nv-video[0].maxFPS", FPS);
-        attr(sb, "x-nv-vqos[0].bw.maximumBitrateKbps", BITRATE_KBPS);
-        attr(sb, "x-ml-video.configuredBitrateKbps", BITRATE_KBPS);
+        attr(sb, "x-nv-video[0].maxFPS", fps);
+        attr(sb, "x-nv-vqos[0].bw.maximumBitrateKbps", bitrateKbps);
+        attr(sb, "x-ml-video.configuredBitrateKbps", bitrateKbps);
+        attr(sb, "x-nv-video[0].clientRefreshRateX100", fps * 100);
         attr(sb, "x-nv-video[0].videoEncoderSlicesPerFrame", 1);
         attr(sb, "x-nv-video[0].maxNumReferenceFrames", 1);
         attr(sb, "x-nv-vqos[0].bitStreamFormat", 0); // 0=H.264

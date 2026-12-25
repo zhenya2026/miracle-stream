@@ -15,6 +15,7 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
+import android.view.MotionEvent;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowInsets;
@@ -42,6 +43,8 @@ public class StreamActivity extends Activity {
     static final String EXTRA_SESSION_URL = "sessionUrl";
     static final String EXTRA_RIKEY_HEX = "rikeyHex";
     static final String EXTRA_APP_TITLE = "appTitle";
+    static final String EXTRA_FPS = "fps";
+    static final String EXTRA_BITRATE = "bitrateKbps";
 
     private static final int WIDTH = 2340;
     private static final int HEIGHT = 1080;
@@ -71,6 +74,10 @@ public class StreamActivity extends Activity {
     private boolean awaitingIdr = true;
     private volatile boolean outputRunning;
     private Thread outputThread;
+
+    private boolean absoluteTouch; // false=鼠标相对模式，true=绝对触控
+    private boolean fillCrop = true; // true=裁切铺满无黑边，false=完整画面
+    private FrameLayout rootLayout;
 
     private volatile long renderedFrames;
     private volatile boolean firstRendered;
@@ -106,6 +113,7 @@ public class StreamActivity extends Activity {
         if (appTitle == null) appTitle = "";
 
         FrameLayout root = new FrameLayout(this);
+        rootLayout = root;
         root.setBackgroundColor(Color.BLACK);
 
         surfaceView = new SurfaceView(this);
@@ -149,7 +157,9 @@ public class StreamActivity extends Activity {
             int w = right - left;
             int h = bottom - top;
             if (w <= 0 || h <= 0) return;
-            float scale = Math.min(w / (float) WIDTH, h / (float) HEIGHT);
+            float scale = fillCrop
+                    ? Math.max(w / (float) WIDTH, h / (float) HEIGHT) * 1.22f // 裁掉主机补的左右黑边
+                    : Math.min(w / (float) WIDTH, h / (float) HEIGHT);
             int vw = Math.round(WIDTH * scale);
             int vh = Math.round(HEIGHT * scale);
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
@@ -173,6 +183,17 @@ public class StreamActivity extends Activity {
         statusView.setText(sessionStatus);
         topBar.addView(statusView, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        topBar.addView(overlayButton("鼠标", v -> {
+            absoluteTouch = !absoluteTouch;
+            ((Button) v).setText(absoluteTouch ? "触控" : "鼠标");
+            appendLog("输入模式=" + (absoluteTouch ? "绝对触控（点哪到哪）" : "鼠标相对（滑动移光标，轻点左键，长按右键，双指滚动）"));
+        }));
+        topBar.addView(overlayButton("铺满", v -> {
+            fillCrop = !fillCrop;
+            ((Button) v).setText(fillCrop ? "铺满" : "完整");
+            rootLayout.requestLayout();
+            appendLog("画面模式=" + (fillCrop ? "裁切铺满（无黑边，边缘略裁）" : "完整画面（可能有黑边）"));
+        }));
         topBar.addView(overlayButton("日志", v -> {
             boolean show = logPanel.getVisibility() != View.VISIBLE;
             logPanel.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -210,6 +231,7 @@ public class StreamActivity extends Activity {
 
         setContentView(root);
         hideSystemBars();
+        surfaceView.setOnTouchListener(this::onStreamTouch);
 
         if (host == null || sessionUrl == null || riKeyHex == null) {
             sessionStatus = "参数缺失，无法串流";
@@ -218,6 +240,9 @@ public class StreamActivity extends Activity {
         }
 
         byte[] riKey = Probe.unhex(riKeyHex);
+        int fps = getIntent().getIntExtra(EXTRA_FPS, 60);
+        int bitrate = getIntent().getIntExtra(EXTRA_BITRATE, 14000);
+        appendLog("串流设置 请求画面=" + WIDTH + "x" + HEIGHT + "x" + fps + " 码率=" + bitrate + "Kbps");
         session = new StreamSession(getFilesDir(), host, sessionUrl, riKey, this::appendLog,
                 new StreamSession.Callback() {
                     @Override
@@ -244,7 +269,7 @@ public class StreamActivity extends Activity {
                             handler.postDelayed(() -> stopAndFinish(false), 1200);
                         });
                     }
-                });
+                }, fps, bitrate);
 
         sessionStarted = true;
         lastStatsMs = System.currentTimeMillis();
@@ -431,7 +456,10 @@ public class StreamActivity extends Activity {
                             appendLog("第一帧已渲染，出画面了");
                         }
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        appendLog("解码输出格式: " + activeCodec.getOutputFormat());
+                        android.media.MediaFormat fmt = activeCodec.getOutputFormat();
+                        appendLog("实际出图=" + fmt.getInteger(android.media.MediaFormat.KEY_WIDTH)
+                                + "x" + fmt.getInteger(android.media.MediaFormat.KEY_HEIGHT)
+                                + "（请求 " + WIDTH + "x" + HEIGHT + "）格式=" + fmt);
                     }
                 } catch (IllegalStateException e) {
                     break; // codec 已释放
@@ -491,6 +519,95 @@ public class StreamActivity extends Activity {
     }
 
     // ---------- 状态/日志/UI 小工具 ----------
+
+    // ---------- 触控/鼠标 ----------
+    private float lastX, lastY, downX, downY;
+    private long downMs;
+    private boolean movedFar;
+    private boolean leftDown;
+    private float lastScrollY;
+    private boolean twoFinger;
+    private long lastMoveSentMs;
+    private int pendingDx, pendingDy;
+
+    private boolean onStreamTouch(View view, MotionEvent e) {
+        if (session == null) return true;
+        int action = e.getActionMasked();
+        float x = e.getX(), y = e.getY();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                downX = lastX = x; downY = lastY = y;
+                downMs = System.currentTimeMillis();
+                movedFar = false; twoFinger = false;
+                if (absoluteTouch) {
+                    sendAbs(x, y);
+                    session.mouseButton(true, 1); leftDown = true;
+                }
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                twoFinger = true;
+                lastScrollY = (e.getY(0) + e.getY(1)) / 2f;
+                if (leftDown) { session.mouseButton(false, 1); leftDown = false; }
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (twoFinger && e.getPointerCount() >= 2) {
+                    float cy = (e.getY(0) + e.getY(1)) / 2f;
+                    int amount = Math.round((cy - lastScrollY) * 2f);
+                    if (amount != 0) { session.mouseScroll(amount); lastScrollY = cy; }
+                    break;
+                }
+                if (Math.abs(x - downX) + Math.abs(y - downY) > 24) movedFar = true;
+                if (absoluteTouch) {
+                    sendAbs(x, y);
+                } else {
+                    pendingDx += Math.round((x - lastX) * 1.6f);
+                    pendingDy += Math.round((y - lastY) * 1.6f);
+                    long now = System.currentTimeMillis();
+                    if (now - lastMoveSentMs >= 8 && (pendingDx != 0 || pendingDy != 0)) {
+                        session.mouseMoveRel(pendingDx, pendingDy);
+                        pendingDx = 0; pendingDy = 0; lastMoveSentMs = now;
+                    }
+                }
+                lastX = x; lastY = y;
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                if (pendingDx != 0 || pendingDy != 0) {
+                    session.mouseMoveRel(pendingDx, pendingDy);
+                    pendingDx = 0; pendingDy = 0;
+                }
+                if (leftDown) { session.mouseButton(false, 1); leftDown = false; }
+                long held = System.currentTimeMillis() - downMs;
+                if (!twoFinger && !movedFar && action == MotionEvent.ACTION_UP) {
+                    if (absoluteTouch) {
+                        if (held >= 500) click(3); // 绝对模式长按=右键（左键已在按下时发出，补右键）
+                    } else if (held >= 500) {
+                        click(3); // 长按右键
+                    } else {
+                        click(1); // 轻点左键
+                    }
+                } else if (twoFinger && !movedFar && held < 300
+                        && action == MotionEvent.ACTION_UP) {
+                    click(3); // 双指轻点右键
+                }
+                twoFinger = false;
+                break;
+        }
+        return true;
+    }
+
+    private void click(int button) {
+        session.mouseButton(true, button);
+        handler.postDelayed(() -> { if (session != null) session.mouseButton(false, button); }, 60);
+    }
+
+    private void sendAbs(float x, float y) {
+        int w = surfaceView.getWidth(), h = surfaceView.getHeight();
+        if (w <= 0 || h <= 0) return;
+        int ax = Math.round(x / w * (WIDTH - 1));
+        int ay = Math.round(y / h * (HEIGHT - 1));
+        session.mouseMoveAbs(ax, ay, WIDTH, HEIGHT);
+    }
 
     private void updateStatus() {
         long now = System.currentTimeMillis();

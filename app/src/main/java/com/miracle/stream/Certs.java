@@ -246,8 +246,19 @@ final class Certs {
     }
 
     private static void writeAll(File file, byte[] data) throws Exception {
-        try (FileOutputStream out = new FileOutputStream(file)) {
+        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(data);
+            out.flush();
+            out.getFD().sync();
+        }
+        if (!tmp.renameTo(file)) {
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                out.write(data);
+                out.flush();
+                out.getFD().sync();
+            }
+            tmp.delete();
         }
     }
 }

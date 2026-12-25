@@ -113,6 +113,30 @@ public class MainActivity extends Activity {
         emptyView.setVisibility(View.GONE);
         root.addView(emptyView);
 
+        LinearLayout setRow = new LinearLayout(this);
+        setRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button fpsBtn = bigButton(fpsLabel(), false, v -> {
+            int[] opts = {30, 60, 90, 144};
+            int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
+            int next = opts[0];
+            for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
+            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("fps", next).apply();
+            ((Button) v).setText(fpsLabel());
+        });
+        Button brBtn = bigButton(bitrateLabel(), false, v -> {
+            int[] opts = {0, 8000, 14000, 30000};
+            int cur = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
+            int next = opts[0];
+            for (int i = 0; i < opts.length; i++) if (opts[i] == cur) next = opts[(i + 1) % opts.length];
+            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("bitrate", next).apply();
+            ((Button) v).setText(bitrateLabel());
+        });
+        setRow.addView(fpsBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        brLp.leftMargin = dp(10);
+        setRow.addView(brBtn, brLp);
+        root.addView(setRow, withBottom(matchWrap(), 10));
+
         rescanButton = bigButton("重新扫描", false, v -> startScan());
         root.addView(rescanButton, withBottom(matchWrap(), 10));
 
@@ -306,7 +330,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 setStatus("正在启动「" + target.title + "」…", true);
-                Probe.SessionParams params = probe.launch(target.id);
+                Probe.SessionParams params = probe.launch(target.id, chosenFps());
                 appendLog("=== 会话已启动，打开串流页 ===");
                 setStatus("会话已启动，正在打开画面…", true);
                 streamedOnce = true;
@@ -317,6 +341,8 @@ public class MainActivity extends Activity {
                     intent.putExtra(StreamActivity.EXTRA_SESSION_URL, params.sessionUrl);
                     intent.putExtra(StreamActivity.EXTRA_RIKEY_HEX, Probe.hex(params.riKey));
                     intent.putExtra(StreamActivity.EXTRA_APP_TITLE, appTitle);
+                    intent.putExtra(StreamActivity.EXTRA_FPS, chosenFps());
+                    intent.putExtra(StreamActivity.EXTRA_BITRATE, chosenBitrateKbps());
                     startActivity(intent);
                 });
             } catch (Exception e) {
@@ -358,6 +384,19 @@ public class MainActivity extends Activity {
             statusView.setText(text);
             spinner.setVisibility(spinning ? View.VISIBLE : View.GONE);
         });
+    }
+
+    private String fpsLabel() {
+        return "帧率 " + getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60);
+    }
+    private String bitrateLabel() {
+        int br = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
+        return br == 0 ? "画质 自动" : "画质 " + (br / 1000) + "M";
+    }
+    private int chosenFps() { return getSharedPreferences("stream", MODE_PRIVATE).getInt("fps", 60); }
+    private int chosenBitrateKbps() {
+        int br = getSharedPreferences("stream", MODE_PRIVATE).getInt("bitrate", 14000);
+        return br == 0 ? 20000 : br; // 自动=给足上限，主机按画面内容自适应
     }
 
     private void newPin() {

@@ -187,6 +187,14 @@ final class ControlChannel {
         closer.start();
     }
 
+    /** 输入数据（0x0206，鼠标通道3）。任意线程可调，日志只打首条。 */
+    private volatile boolean inputLogged;
+    void sendInput(byte[] payload) {
+        if (!connected) return;
+        if (!inputLogged) { inputLogged = true; logger.log("input 首条输入已发送 len=" + payload.length); }
+        sendControlMessage(0x0206, payload, 3);
+    }
+
     /** 请求 IDR 关键帧（丢帧/等首帧时用，上层限频）。任意线程可调。 */
     void requestIdr() {
         if (!connected) return;

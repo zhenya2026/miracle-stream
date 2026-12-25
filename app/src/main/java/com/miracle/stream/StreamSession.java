@@ -30,6 +30,8 @@ final class StreamSession {
     private final byte[] riKey;
     private final Probe.Logger logger;
     private final Callback callback;
+    private final int fps;
+    private final int bitrateKbps;
 
     private VideoReceiver video;
     private ControlChannel control;
@@ -42,7 +44,9 @@ final class StreamSession {
     private long lastIdrRequestMs;
 
     StreamSession(File filesDir, String host, String sessionUrl, byte[] riKey,
-                  Probe.Logger logger, Callback callback) {
+                  Probe.Logger logger, Callback callback, int fps, int bitrateKbps) {
+        this.fps = fps;
+        this.bitrateKbps = bitrateKbps;
         this.filesDir = filesDir;
         this.host = host;
         this.sessionUrl = sessionUrl;
@@ -55,7 +59,7 @@ final class StreamSession {
     void start() throws Exception {
         running = true;
         callback.onStatus("正在和电脑协商…");
-        Rtsp rtsp = new Rtsp(sessionUrl, host, riKey, logger);
+        Rtsp rtsp = new Rtsp(sessionUrl, host, riKey, logger, fps, bitrateKbps);
         Rtsp.Result result = rtsp.handshake();
         if (stopped) throw new IllegalStateException("用户已退出，取消串流");
         callback.onStatus("协商完成，正在打开画面通道…");
@@ -167,6 +171,40 @@ final class StreamSession {
         lastIdrRequestMs = now;
         if (control != null) control.requestIdr();
     }
+
+    // ---------- 输入（0x0206 负载：BE32 size | LE32 magic | body） ----------
+    private byte[] inputPacket(int magic, byte[] body) {
+        byte[] p = new byte[8 + body.length];
+        Crypto.putBe32(p, 0, 4 + body.length);
+        Crypto.putLe32(p, 4, magic);
+        System.arraycopy(body, 0, p, 8, body.length);
+        return p;
+    }
+    private void sendInput(int magic, byte[] body) {
+        if (control != null) control.sendInput(inputPacket(magic, body));
+    }
+    void mouseMoveRel(int dx, int dy) {
+        if (dx == 0 && dy == 0) return;
+        byte[] b = new byte[4];
+        Crypto.putBe16(b, 0, clamp16(dx)); Crypto.putBe16(b, 2, clamp16(dy));
+        sendInput(7, b);
+    }
+    void mouseMoveAbs(int x, int y, int width, int height) {
+        byte[] b = new byte[10];
+        Crypto.putBe16(b, 0, clamp16(x)); Crypto.putBe16(b, 2, clamp16(y));
+        Crypto.putBe16(b, 6, clamp16(width - 1)); Crypto.putBe16(b, 8, clamp16(height - 1));
+        sendInput(5, b);
+    }
+    void mouseButton(boolean down, int button) { // 1左 2中 3右
+        sendInput(down ? 8 : 9, new byte[]{(byte) button});
+    }
+    void mouseScroll(int amount) { // 1/120 轮单位，正=上滚
+        if (amount == 0) return;
+        byte[] b = new byte[6];
+        Crypto.putBe16(b, 0, clamp16(amount)); Crypto.putBe16(b, 2, clamp16(amount));
+        sendInput(10, b);
+    }
+    private static int clamp16(int v) { return Math.max(-32768, Math.min(32767, v)); }
 
     boolean isControlConnected() {
         return control != null && control.isConnected();
