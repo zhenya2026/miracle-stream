@@ -182,6 +182,7 @@ final class StreamSession implements StreamControl {
         }
         JSONObject auth = new JSONObject();
         auth.put("type", Protocol.MSG_AUTH);
+        auth.put("kind", pairingCode.matches("\\d{6}") ? "pin" : "token");
         auth.put("hmac", Protocol.authHmacHex(pairingCode, nonce));
         writeNow(auth);
         JSONObject authReply = reader.read();

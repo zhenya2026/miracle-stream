@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -149,6 +150,12 @@ func loadConfig(path string) Config {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			log.Printf("配置文件解析失败（%v），按默认配置启动", err)
 			cfg = defaultConfig()
+			// 配置损坏也不能换令牌：尽量把旧 token 抢救回来，
+			// 否则已配对手机全部被拒绝、被迫重新配对。
+			if m := regexp.MustCompile(`"token"\s*:\s*"([0-9a-fA-F]{8,})"`).FindSubmatch(data); m != nil {
+				cfg.Token = string(m[1])
+				log.Printf("已从损坏配置中恢复原配对令牌")
+			}
 		}
 	}
 	// 端口迁移：旧版 47990 段紧贴 Sunshine/星核端口段（47984/47989/47998/
@@ -194,10 +201,46 @@ func loadConfig(path string) Config {
 }
 
 func saveConfig(path string, cfg Config) {
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 	data, _ := json.MarshalIndent(cfg, "", "  ")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		log.Printf("保存配置失败：%v", err)
 	}
+}
+
+// stableConfigPath 配对令牌等配置的固定存放位置（%APPDATA%\MiracleStream\），
+// 与 exe 所在目录无关。旧版配置放 exe 同目录，用户从微信文件目录/桌面等
+// 不同位置运行新版时读不到旧配置、令牌被重新生成，已配对手机全部被拒绝。
+func stableConfigPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "MiracleStream", "miracle-host.json")
+}
+
+// resolveConfigPath 决定实际读写配置：显式 -config 优先；否则用固定位置，
+// 固定位置还没有时把 exe 同目录的旧配置迁移过去（保留原令牌）。
+func resolveConfigPath(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	stable := stableConfigPath()
+	if _, err := os.Stat(stable); err == nil {
+		return stable
+	}
+	legacy := filepath.Join(exeDir(), "miracle-host.json")
+	if data, err := os.ReadFile(legacy); err == nil && len(data) > 0 {
+		_ = os.MkdirAll(filepath.Dir(stable), 0o755)
+		if err := os.WriteFile(stable, data, 0o600); err == nil {
+			log.Printf("已把旧配置迁移到固定位置：%s（配对令牌不变）", stable)
+			return stable
+		}
+		log.Printf("迁移旧配置失败，继续使用 exe 同目录配置：%s", legacy)
+		return legacy
+	}
+	return stable
 }
 
 func randomHex(n int) string {
@@ -327,7 +370,7 @@ func main() {
 	if logPath != "" {
 		log.Printf("奇迹串流主机启动，日志文件：%s", logPath)
 	}
-	cfgFlag := flag.String("config", "", "配置文件路径（默认 exe 同目录 miracle-host.json）")
+	cfgFlag := flag.String("config", "", "配置文件路径（默认 %APPDATA%\\MiracleStream\\miracle-host.json，固定位置与 exe 目录无关）")
 	encoderFlag := flag.String("encoder", "", "编码器 auto|h264_nvenc|h264_amf|h264_qsv|libx264")
 	captureFlag := flag.String("capture", "", "捕获 auto|ddagrab|gdigrab|testsrc")
 	shareFlag := flag.String("share-dir", "", "文件传输目录")
@@ -338,10 +381,8 @@ func main() {
 		showConsole()
 	}
 
-	cfgPath := *cfgFlag
-	if cfgPath == "" {
-		cfgPath = filepath.Join(exeDir(), "miracle-host.json")
-	}
+	cfgPath := resolveConfigPath(*cfgFlag)
+	log.Printf("配置文件：%s", cfgPath)
 	cfg := loadConfig(cfgPath)
 	if *encoderFlag != "" {
 		cfg.Encoder = *encoderFlag
@@ -359,6 +400,13 @@ func main() {
 		cfg.Token = randomHex(8) // 16 位十六进制持久口令，配对后下发手机
 	}
 	saveConfig(cfgPath, cfg)
+	if *cfgFlag == "" {
+		// 同步一份到 exe 同目录：回退旧版运行时也能读到同一令牌
+		legacy := filepath.Join(exeDir(), "miracle-host.json")
+		if legacy != cfgPath {
+			saveConfig(legacy, cfg)
+		}
+	}
 	if err := os.MkdirAll(cfg.ShareDir, 0o755); err != nil {
 		log.Printf("创建共享目录失败：%v", err)
 	}

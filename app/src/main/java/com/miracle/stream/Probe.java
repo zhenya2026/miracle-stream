@@ -53,6 +53,19 @@ final class Probe {
         NotPairedException(String msg) { super(msg); }
     }
 
+    /** 主机明确拒绝鉴权（code=auth_failed 需重新配对 / auth_locked 限速等待）。
+     *  与网络无响应严格区分：auth_failed 时界面应清掉旧口令并弹连接码输入，
+     *  绝不能拿失效口令反复重试把 IP 锁死。 */
+    static final class AuthRejectedException extends Exception {
+        final String code;
+        AuthRejectedException(String code, String msg) {
+            super(msg);
+            this.code = code == null ? "" : code;
+        }
+        boolean needPair() { return "auth_failed".equals(code); }
+        boolean locked() { return "auth_locked".equals(code); }
+    }
+
     /** launch 组好的会话参数：sessionUrl 形如 miracle://host:48990?code=持久口令。 */
     static final class SessionParams {
         final String host;
@@ -139,7 +152,7 @@ final class Probe {
         String given = code == null ? "" : code.trim();
         if (given.isEmpty()) throw new IllegalArgumentException("配对码为空");
         try (Conn conn = connect()) {
-            JSONObject reply = auth(conn, given);
+            JSONObject reply = auth(conn, given, isPin(given) ? "pin" : "token");
             String token = reply.optString("token", "").trim();
             // 用 6 位配对码鉴权时主机下发持久口令并轮换配对码，必须存 token；
             // 直接用持久口令鉴权时无 token 字段，存输入本身。
@@ -159,7 +172,7 @@ final class Probe {
             throw new NotPairedException("尚未配对，本地没有这台主机的口令");
         }
         try (Conn conn = connect()) {
-            JSONObject reply = auth(conn, cred);
+            JSONObject reply = auth(conn, cred, "token");
             String token = reply.optString("token", "").trim();
             if (!token.isEmpty() && !token.equals(cred)) saveCredential(token);
             JSONObject ping = new JSONObject();
@@ -195,7 +208,7 @@ final class Probe {
             throw new NotPairedException("尚未配对，没有口令可发停止指令");
         }
         try (Conn conn = connect()) {
-            auth(conn, cred);
+            auth(conn, cred, "token");
             JSONObject stop = new JSONObject();
             stop.put("type", Protocol.MSG_STOP_STREAM);
             conn.send(stop);
@@ -253,7 +266,7 @@ final class Probe {
                 throw new IllegalStateException("主机未返回握手响应（目标设备可能不是奇迹串流主机）");
             }
             if (Protocol.MSG_ERROR.equals(hello.optString("type"))) {
-                throw new IllegalStateException(
+                throw new AuthRejectedException(hello.optString("code", ""),
                         hello.optString("message", "主机拒绝连接"));
             }
             if (!Protocol.MSG_HELLO.equals(hello.optString("type"))) {
@@ -270,19 +283,39 @@ final class Probe {
         }
     }
 
-    private JSONObject auth(Conn conn, String code) throws Exception {
+    private static boolean isPin(String code) {
+        return code != null && code.matches("\\d{6}");
+    }
+
+    private JSONObject auth(Conn conn, String code, String kind) throws Exception {
         String nonce = conn.hello.optString("nonce", "");
         JSONObject auth = new JSONObject();
         auth.put("type", Protocol.MSG_AUTH);
+        auth.put("kind", kind);
         auth.put("hmac", Protocol.authHmacHex(code, nonce));
         conn.send(auth);
         JSONObject reply = conn.reader.read();
         if (reply == null) throw new IllegalStateException("鉴权时连接被主机关闭");
         if (!Protocol.MSG_AUTH_OK.equals(reply.optString("type"))) {
-            throw new IllegalStateException(reply.optString("message",
-                    "配对码/口令错误，请核对电脑主机程序上显示的配对码"));
+            throw new AuthRejectedException(reply.optString("code", "auth_failed"),
+                    reply.optString("message",
+                            "连接码错误，请核对计算机端托盘菜单里显示的连接码"));
         }
         return reply;
+    }
+
+    /** 清掉当前主机的已存口令（主机明确拒绝后调用，下次走重新配对）。 */
+    void clearCredential() {
+        if (host == null) return;
+        credentials.remove(host.trim().toLowerCase(java.util.Locale.US));
+        try {
+            File target = new File(dir, CRED_FILE);
+            try (FileOutputStream out = new FileOutputStream(target)) {
+                credentials.store(out, "miracle-stream paired hosts");
+            }
+        } catch (IOException e) {
+            logger.log("清除失效口令落盘失败: " + e.getMessage());
+        }
     }
 
     private void saveCredential(String cred) throws IOException {

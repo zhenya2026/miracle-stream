@@ -1593,15 +1593,21 @@ public class MainActivity extends Activity {
 
     /** 首次连接/长按卡片：输入电脑主机程序上显示的配对码。 */
     private void showPairCodeDialog(String host, String name, boolean remote) {
+        showPairCodeDialog(host, name, remote, null);
+    }
+
+    /** reason 非空 = 旧口令已被主机拒绝后的重新配对：不预填失效口令。 */
+    private void showPairCodeDialog(String host, String name, boolean remote,
+                                    String reason) {
         EditText input = new EditText(this);
-        input.setHint("配对码/口令");
-        input.setInputType(InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        input.setText(savedPairCode(host));
+        input.setHint("6 位连接码");
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (reason == null) input.setText(savedPairCode(host));
         new AlertDialog.Builder(this)
-                .setTitle("输入配对码")
-                .setMessage("配对码显示于计算机端主机程序界面，输入后即可连接「" + name
-                        + "」，后续连接该设备无需再次输入。")
+                .setTitle(reason == null ? "输入连接码" : "重新配对")
+                .setMessage(reason != null ? reason
+                        : "连接码在计算机端任务栏托盘图标的右键菜单里，输入后即可连接「"
+                        + name + "」，后续连接该设备无需再次输入。")
                 .setView(input)
                 .setPositiveButton("连接", (d, w) -> {
                     String code = input.getText().toString().trim();
@@ -1673,6 +1679,8 @@ public class MainActivity extends Activity {
                     setStatus("已配对，正在准备画面…", true);
                     try {
                         probe.appList();
+                    } catch (Probe.AuthRejectedException e) {
+                        throw e; // 主机明确拒绝旧口令：走重新配对，不误报网络问题
                     } catch (Exception e) {
                         throw new IllegalStateException("已配对，但主机无响应（可能为主机繁忙或网络异常，请稍后重试，无需重新配对）："
                                 + e.getMessage(), e);
@@ -1738,6 +1746,24 @@ public class MainActivity extends Activity {
                     intent.putExtra(StreamActivity.EXTRA_MODE, "miracle");
                     startActivity(intent);
                 });
+            } catch (Probe.AuthRejectedException e) {
+                appendLog("!!! 连接失败: " + e.getMessage());
+                if (e.locked()) {
+                    setStatus("连接码错误次数过多，请 60 秒后再试", false);
+                } else {
+                    // 旧口令失效/连接码错误：清掉失效凭据，自动弹重新配对，
+                    // 不拿失效口令反复重试（会把 IP 锁 60 秒）。
+                    if (probe != null) probe.clearCredential();
+                    sp("pair").edit().remove(ip).apply();
+                    if (code.equals(sp("helper").getString("token", ""))) {
+                        sp("helper").edit().remove("token").apply();
+                    }
+                    setStatus("配对已失效，请重新输入连接码", false);
+                    runOnUiThread(() -> showPairCodeDialog(ip, name, remote,
+                            "已保存的配对口令已被计算机拒绝（可能计算机端更换或重装了主机程序）。\n\n"
+                            + "请右键计算机任务栏托盘里的奇迹串流图标，"
+                            + "把菜单里显示的 6 位连接码填进来重新配对。"));
+                }
             } catch (Exception e) {
                 appendLog("!!! 连接失败: " + e.getMessage());
                 Throwable cause = e.getCause();

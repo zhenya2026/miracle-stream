@@ -690,7 +690,7 @@ final class HelperClient {
                 throw new IOException("目标设备不是奇迹串流主机（未返回握手响应）");
             }
             String nonce = strField(hello, "nonce", "");
-            conn.sendJson("{\"type\":\"auth\",\"hmac\":\""
+            conn.sendJson("{\"type\":\"auth\",\"kind\":\"token\",\"hmac\":\""
                     + authHmacHex(token, nonce) + "\"}");
             String reply = conn.readJsonRaw();
             if (!"auth_ok".equals(strField(reply, "type", ""))) {

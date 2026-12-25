@@ -144,14 +144,15 @@ func hmacHex(key, msg string) string {
 }
 
 // auth：服务端发随机 nonce；手机二选一回
-//   - {"type":"auth","hmac":HMAC(持久口令,nonce)} 已配对设备
-//   - {"type":"pair","pin_hmac":HMAC(PIN,nonce)} 首次配对，成功下发持久口令
+//   - {"type":"auth","kind":"token","hmac":HMAC(持久口令,nonce)} 已配对设备
+//   - {"type":"auth","kind":"pin","hmac":HMAC(PIN,nonce)} 输连接码配对，成功下发持久口令
+//   - {"type":"pair","pin_hmac":HMAC(PIN,nonce)} 旧版首次配对
+//
+// 限速只针对 PIN 猜测：持久口令是 64 位随机数，猜不出来；手机存的旧口令
+// 失效（主机换过配置等）时反复重试绝不能把 IP 锁 60 秒，连正确连接码都进不去。
+// kind=token 时只验口令、不验 PIN，防止拿 kind 字段绕过 PIN 限速。
 func (c *connHandler) auth() bool {
 	h := c.h
-	if h.authLocked(c.peerIP) {
-		c.sendErr("auth_locked", "失败次数过多，请 60 秒后再试")
-		return false
-	}
 	nonce := randomHex(16)
 	c.send(map[string]any{"type": "hello", "version": protocolVersion,
 		"nonce": nonce, "host_name": h.name})
@@ -160,6 +161,7 @@ func (c *connHandler) auth() bool {
 	if err != nil {
 		return false
 	}
+	kind, _ := msg["kind"].(string)
 	switch msg["type"] {
 	case "auth":
 		given, _ := msg["hmac"].(string)
@@ -169,6 +171,18 @@ func (c *connHandler) auth() bool {
 				"host_name": h.name})
 			log.Printf("%s 鉴权通过（持久口令）", c.peer)
 			return true
+		}
+		if kind == "token" {
+			// 已配对口令失效：明确告诉手机重新输连接码，不计数、不锁 IP
+			c.send(map[string]any{"type": "error", "code": "auth_failed",
+				"need_pair": true,
+				"message": "已保存的配对口令已失效，请重新输入计算机端显示的连接码"})
+			log.Printf("%s 已保存口令失效，已提示重新配对（不计入限速）", c.peer)
+			return false
+		}
+		if h.authLocked(c.peerIP) {
+			c.sendErr("auth_locked", "连接码错误次数过多，请 60 秒后再试")
+			return false
 		}
 		// 手机端填 6 位配对码也行：校验当前 PIN，通过后下发持久口令并轮换 PIN
 		pin, _ := h.currentPIN()
@@ -181,6 +195,10 @@ func (c *connHandler) auth() bool {
 			return true
 		}
 	case "pair":
+		if h.authLocked(c.peerIP) {
+			c.sendErr("auth_locked", "连接码错误次数过多，请 60 秒后再试")
+			return false
+		}
 		pin, _ := h.currentPIN()
 		given, _ := msg["pin_hmac"].(string)
 		if hmac.Equal([]byte(given), []byte(hmacHex(pin, nonce))) {
@@ -191,10 +209,15 @@ func (c *connHandler) auth() bool {
 			h.newPIN() // 用过的 PIN 立即轮换
 			return true
 		}
+	default:
+		c.sendErr("auth_failed", "鉴权方式不正确，已拒绝连接")
+		return false
 	}
 	h.authFailed(c.peerIP)
-	c.sendErr("auth_failed", "口令/PIN 错误，已拒绝连接")
-	log.Printf("%s 鉴权失败，已拒绝", c.peer)
+	c.send(map[string]any{"type": "error", "code": "auth_failed",
+		"need_pair": true,
+		"message": "连接码错误，请核对计算机端托盘菜单里显示的连接码"})
+	log.Printf("%s 连接码鉴权失败，已拒绝", c.peer)
 	return false
 }
 
