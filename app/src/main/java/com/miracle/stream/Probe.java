@@ -240,6 +240,7 @@ final class Probe {
             throw new IllegalStateException("尚未配置主机地址");
         }
         Socket socket = new Socket();
+        LanNetwork.bind(socket, hostOnly());
         try {
             socket.connect(new InetSocketAddress(hostOnly(), controlPort()),
                     CONNECT_TIMEOUT_MS);

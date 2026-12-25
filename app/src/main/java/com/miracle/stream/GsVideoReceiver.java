@@ -122,7 +122,7 @@ final class GsVideoReceiver {
 
     /** 绑 socket 并开始收包（PLAY 前调用，避免错过首帧）；ping 由 startPing 单独开。 */
     void start() throws Exception {
-        socket = bindClientSocket(CLIENT_PORT, logger, "video");
+        socket = bindClientSocket(CLIENT_PORT, logger, "video", host);
         try {
             socket.setReceiveBufferSize(1 << 20);
         } catch (Exception ignored) {
@@ -152,16 +152,21 @@ final class GsVideoReceiver {
         if (recvThread != null) recvThread.interrupt();
     }
 
-    static DatagramSocket bindClientSocket(int preferredPort, Probe.Logger logger, String what)
+    static DatagramSocket bindClientSocket(int preferredPort, Probe.Logger logger, String what,
+            String host)
             throws Exception {
         try {
             DatagramSocket s = new DatagramSocket(null);
+            LanNetwork.bind(s, host); // 局域网串流绕过 VPN 走 WiFi 物理网络
             s.setReuseAddress(true);
             s.bind(new InetSocketAddress(preferredPort));
             return s;
         } catch (Exception e) {
             logger.log(what + " 绑固定端口 " + preferredPort + " 失败(" + e + ")，改用随机端口");
-            return new DatagramSocket();
+            DatagramSocket s = new DatagramSocket(null);
+            LanNetwork.bind(s, host);
+            s.bind(new InetSocketAddress(0));
+            return s;
         }
     }
 

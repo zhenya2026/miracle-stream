@@ -338,7 +338,7 @@ final class GsProbe {
 
     private String httpGet(String url, boolean tls, int readTimeoutMs) throws Exception {
         logger.log("GET " + shorten(url));
-        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection conn = (HttpURLConnection) LanNetwork.openConnection(new URL(url));
         if (tls) {
             HttpsURLConnection https = (HttpsURLConnection) conn;
             https.setSSLSocketFactory(sslContext().getSocketFactory());

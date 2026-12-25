@@ -242,6 +242,7 @@ final class Rtsp {
         byte[] plain = requestText.getBytes(StandardCharsets.US_ASCII);
         byte[] raw;
         try (Socket socket = new Socket()) {
+            LanNetwork.bind(socket, host);
             socket.connect(new InetSocketAddress(host, port), 5000);
             socket.setSoTimeout(10000);
             socket.setTcpNoDelay(true);

@@ -70,7 +70,7 @@ final class AudioReceiver {
     /** 绑 socket、起收包与解码线程（协商前调用）；ping 由 startPing 单独开。 */
     void start() throws Exception {
         socket = VideoReceiver.bindClientSocket(
-                Protocol.CLIENT_UDP_AUDIO_PORT, logger, "audio");
+                Protocol.CLIENT_UDP_AUDIO_PORT, logger, "audio", host);
         socket.setSoTimeout(5); // 短超时：兼作重排缓冲的缺口检查节拍
         running = true;
         decodeThread = new Thread(this::decodeLoop, "audio-decode");

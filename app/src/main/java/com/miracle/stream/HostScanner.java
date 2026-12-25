@@ -99,6 +99,9 @@ final class HostScanner {
 
     private void scan() {
         logger.log("=== 发现局域网主机（UDP " + DISCOVERY_PORT + " 广播查询）===");
+        if (LanNetwork.vpnActive()) {
+            logger.log("检测到 VPN 已连接，发现改走 WiFi 物理网络（绕过 VPN）");
+        }
         acquireMulticastLock();
         String self = selfIpv4();
         if (self != null) logger.log("手机 IP: " + self);
@@ -166,13 +169,17 @@ final class HostScanner {
     private DatagramSocket openSocket() throws Exception {
         try {
             DatagramSocket s = new DatagramSocket(null);
+            LanNetwork.bindLan(s); // VPN 开着时广播也要走 WiFi 物理网络
             s.setReuseAddress(true);
             s.bind(new InetSocketAddress(DISCOVERY_PORT));
             return s;
         } catch (Exception e) {
             logger.log("绑发现端口 " + DISCOVERY_PORT + " 失败（" + e.getMessage()
                     + "），改随机端口发查询");
-            return new DatagramSocket();
+            DatagramSocket s = new DatagramSocket(null);
+            LanNetwork.bindLan(s);
+            s.bind(new InetSocketAddress(0));
+            return s;
         }
     }
 
@@ -259,6 +266,7 @@ final class HostScanner {
     /** 连 TCP 47990 读一行 hello，确认是奇迹串流主机才上报；不鉴权。 */
     private void probeTcp(String ip) {
         try (Socket s = new Socket()) {
+            LanNetwork.bind(s, ip);
             s.connect(new InetSocketAddress(ip, Protocol.TCP_CONTROL_PORT), 400);
             s.setSoTimeout(800);
             BufferedReader reader = new BufferedReader(new InputStreamReader(
@@ -277,6 +285,10 @@ final class HostScanner {
     // ---------- 本机 IP / 多播锁 ----------
 
     private String selfIpv4() {
+        // 优先 WiFi 物理网络地址：VPN 开着时 getActiveNetwork 是隧道，
+        // 隧道地址推出的网段搜不到局域网主机。
+        String wifiIp = LanNetwork.selfIpv4();
+        if (wifiIp != null) return wifiIp;
         try {
             ConnectivityManager cm = (ConnectivityManager)
                     context.getSystemService(Context.CONNECTIVITY_SERVICE);

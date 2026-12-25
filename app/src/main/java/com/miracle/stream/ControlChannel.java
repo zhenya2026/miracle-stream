@@ -142,7 +142,9 @@ final class ControlChannel {
     }
 
     void start() throws Exception {
-        socket = new DatagramSocket();
+        socket = new DatagramSocket(null);
+        LanNetwork.bind(socket, host);
+        socket.bind(new java.net.InetSocketAddress(0));
         socket.setSoTimeout(50);
         hostAddr = InetAddress.getByName(host);
         running = true;

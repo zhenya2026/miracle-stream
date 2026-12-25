@@ -75,6 +75,9 @@ final class GsHostScanner {
 
     private void scan() {
         logger.log("=== 扫描局域网主机 ===");
+        if (LanNetwork.vpnActive()) {
+            logger.log("检测到 VPN 已连接，扫描改走 WiFi 物理网络（绕过 VPN）");
+        }
         startDiscovery();
         List<String> targets = subnetTargets();
         if (targets.isEmpty()) {
@@ -171,7 +174,16 @@ final class GsHostScanner {
                 public void onStopDiscoveryFailed(String serviceType, int errorCode) {
                 }
             };
-            nsdManager.discoverServices("_nvstream._tcp", NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+            android.net.Network wifi = LanNetwork.wifiNetwork();
+            if (wifi != null && android.os.Build.VERSION.SDK_INT >= 34) {
+                // Android 14+ 可指定 mDNS 走 WiFi 物理网络，绕过 VPN
+                nsdManager.discoverServices("_nvstream._tcp",
+                        NsdManager.PROTOCOL_DNS_SD, wifi,
+                        Runnable::run, discoveryListener);
+            } else {
+                nsdManager.discoverServices("_nvstream._tcp",
+                        NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+            }
         } catch (Exception e) {
             logger.log("mDNS 异常，只走子网扫描: " + e.getMessage());
         }
@@ -212,6 +224,9 @@ final class GsHostScanner {
     }
 
     private String selfIpv4() {
+        // 优先 WiFi 物理网络地址，VPN 开着时默认网络是隧道、网段不对
+        String wifiIp = LanNetwork.selfIpv4();
+        if (wifiIp != null) return wifiIp;
         try {
             ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm != null) {
@@ -239,7 +254,7 @@ final class GsHostScanner {
         HttpURLConnection conn = null;
         try {
             URL url = new URL("http://" + ip + ":47989/serverinfo?uniqueid=scan&uuid=scan");
-            conn = (HttpURLConnection) url.openConnection();
+            conn = (HttpURLConnection) LanNetwork.openConnection(url);
             conn.setConnectTimeout(600);
             conn.setReadTimeout(1500);
             conn.setRequestProperty("User-Agent", "miracle-stream-probe");

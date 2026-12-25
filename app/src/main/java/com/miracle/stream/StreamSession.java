@@ -163,6 +163,7 @@ final class StreamSession implements StreamControl {
         if (stopped) throw new IllegalStateException("用户已退出，取消串流");
 
         controlSocket = new Socket();
+        LanNetwork.bind(controlSocket, host);
         controlSocket.connect(new InetSocketAddress(host, controlPort), 5000);
         controlSocket.setTcpNoDelay(true);
         controlSocket.setSoTimeout(10000);

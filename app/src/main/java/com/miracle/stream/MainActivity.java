@@ -145,6 +145,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        LanNetwork.init(this); // 局域网发现/连接绕过 VPN 走 WiFi 物理网络
 
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
@@ -774,6 +775,7 @@ public class MainActivity extends Activity {
                 String host = e.getKey();
                 long start = System.currentTimeMillis();
                 try (Socket socket = new Socket()) {
+                    LanNetwork.bind(socket, host);
                     socket.connect(new InetSocketAddress(
                             InetAddress.getByName(host), PORT_CONTROL_TCP), 3000);
                     long ms = System.currentTimeMillis() - start;
@@ -1329,7 +1331,9 @@ public class MainActivity extends Activity {
                 for (int i = 0; i < 16; i++) {
                     System.arraycopy(macBytes, 0, packet, 6 + i * 6, 6);
                 }
-                try (DatagramSocket socket = new DatagramSocket()) {
+                try (DatagramSocket socket = new DatagramSocket(null)) {
+                    LanNetwork.bindLan(socket);
+                    socket.bind(new InetSocketAddress(0));
                     socket.setBroadcast(true);
                     // 全网广播 + 本网段广播各发一份，提高到达率
                     socket.send(new DatagramPacket(packet, packet.length,

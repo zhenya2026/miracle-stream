@@ -114,7 +114,7 @@ final class GsStreamSession implements StreamControl {
 
     /** 音频 socket：ping 保活 + 排空计数。星核模式不解码声音。 */
     private void startAudio(Rtsp.Result result) throws Exception {
-        audioSocket = GsVideoReceiver.bindClientSocket(50000, logger, "audio");
+        audioSocket = GsVideoReceiver.bindClientSocket(50000, logger, "audio", host);
         audioSocket.setSoTimeout(100);
         final byte[] pingPayload = GsVideoReceiver.normalizePingPayload(
                 result.audioPingPayload, logger, "audio");

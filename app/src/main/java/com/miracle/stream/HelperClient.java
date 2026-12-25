@@ -676,6 +676,7 @@ final class HelperClient {
         boolean lan = address.isSiteLocalAddress() || address.isLinkLocalAddress()
                 || address.isLoopbackAddress();
         Socket socket = new Socket();
+        LanNetwork.bind(socket, candidate);
         socket.setReceiveBufferSize(1024 * 1024);
         socket.setSendBufferSize(1024 * 1024);
         socket.connect(new InetSocketAddress(address, CONTROL_PORT),
