@@ -238,7 +238,22 @@ final class Probe {
         if (apps.isEmpty()) logger.log("  （空列表：检查星核里有没有配置应用）");
     }
 
-    void launch(String appId) throws Exception {
+    /** launch 成功后交给串流页的参数：RTSP 地址 + 本次会话的 rikey。 */
+    static final class SessionParams {
+        final String host;
+        final String sessionUrl;
+        final byte[] riKey;
+        final int riKeyId;
+
+        SessionParams(String host, String sessionUrl, byte[] riKey, int riKeyId) {
+            this.host = host;
+            this.sessionUrl = sessionUrl;
+            this.riKey = riKey;
+            this.riKeyId = riKeyId;
+        }
+    }
+
+    SessionParams launch(String appId) throws Exception {
         byte[] riKey = new byte[16];
         byte[] riIvHead = new byte[4];
         random.nextBytes(riKey);
@@ -259,9 +274,13 @@ final class Probe {
                 + "&remoteControllersBitmap=0&gcmap=0&gcpersist=1"
                 + "&corever=1", true, 30000, 2, verb);
         checkStatus(body, verb);
-        logger.log("会话启动返回 sessionUrl0=" + tag(body, "sessionUrl0"));
+        String sessionUrl = tag(body, "sessionUrl0").trim();
+        logger.log("会话启动返回 sessionUrl0=" + sessionUrl);
         logger.log("gamesession=" + tag(body, "gamesession") + " resume=" + tag(body, "resume"));
-        logger.log("探针到此为止：拿到 RTSP 地址即阶段0通过，画面是阶段1的事");
+        if (sessionUrl.isEmpty()) {
+            throw new IllegalStateException(verb + " 返回的 sessionUrl0 为空，无法进入串流");
+        }
+        return new SessionParams(host, sessionUrl, riKey, riKeyId);
     }
 
     void cancel() throws Exception {
@@ -319,7 +338,7 @@ final class Probe {
         // 明确 HTTP/1.1 语义与 Accept/User-Agent，与阶段5能通的请求保持一致并可对照日志。
         conn.setRequestProperty("Connection", "close");
         conn.setRequestProperty("Accept", "*/*");
-        conn.setRequestProperty("User-Agent", "MiracleStream/0.3-probe");
+        conn.setRequestProperty("User-Agent", "MiracleStream/0.4-stage1");
         long startMs = System.currentTimeMillis();
         try {
             conn.connect();

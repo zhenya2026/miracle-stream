@@ -2,6 +2,7 @@ package com.miracle.stream;
 
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.Intent;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Color;
@@ -45,6 +46,7 @@ public class MainActivity extends Activity {
     private HostScanner scanner;
     private volatile boolean busy;
     private volatile boolean scanning;
+    private boolean streamedOnce;
     private String pin;
 
     private TextView statusView;
@@ -178,6 +180,17 @@ public class MainActivity extends Activity {
         if (scanner != null && scanner.isRunning()) scanner.stop();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 从串流页回来：重新扫描，方便一键重连
+        if (streamedOnce && !busy) {
+            streamedOnce = false;
+            setStatus("已断开串流，重新扫描电脑…", true);
+            startScan();
+        }
+    }
+
     // ---------- 扫描 ----------
 
     private void startScan() {
@@ -293,9 +306,19 @@ public class MainActivity extends Activity {
                     }
                 }
                 setStatus("正在启动「" + target.title + "」…", true);
-                probe.launch(target.id);
-                appendLog("=== 会话已启动 ===");
-                setStatus("✅ 会话已启动，阶段0通过", false);
+                Probe.SessionParams params = probe.launch(target.id);
+                appendLog("=== 会话已启动，打开串流页 ===");
+                setStatus("会话已启动，正在打开画面…", true);
+                streamedOnce = true;
+                final String appTitle = target.title;
+                runOnUiThread(() -> {
+                    Intent intent = new Intent(this, StreamActivity.class);
+                    intent.putExtra(StreamActivity.EXTRA_HOST, params.host);
+                    intent.putExtra(StreamActivity.EXTRA_SESSION_URL, params.sessionUrl);
+                    intent.putExtra(StreamActivity.EXTRA_RIKEY_HEX, Probe.hex(params.riKey));
+                    intent.putExtra(StreamActivity.EXTRA_APP_TITLE, appTitle);
+                    startActivity(intent);
+                });
             } catch (Exception e) {
                 appendLog("!!! 连接失败: " + e.getMessage());
                 Throwable cause = e.getCause();

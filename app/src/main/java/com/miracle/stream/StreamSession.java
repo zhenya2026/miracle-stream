@@ -1,0 +1,213 @@
+package com.miracle.stream;
+
+import java.io.File;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.SocketTimeoutException;
+
+/**
+ * 一次串流会话的编排（阶段1）：RTSP 协商 → 备好视频/音频 socket → PLAY →
+ * 视频 ping + 音频 ping + 控制通道。退出时停全部线程/socket 并调 cancel。
+ *
+ * 预留接口：音频 Opus 解码与输入注入（键鼠/手柄）后续阶段接入，
+ * 本批音频只 ping 保活 + 计数排空，输入只留 ControlChannel.sendControlMessage 入口。
+ */
+final class StreamSession {
+    interface Callback {
+        void onStatus(String status);
+
+        void onFrame(byte[] annexB, long frameIndex, boolean containsIdr);
+
+        void onError(String message);
+
+        void onTerminated(String message);
+    }
+
+    private final File filesDir;
+    private final String host;
+    private final String sessionUrl;
+    private final byte[] riKey;
+    private final Probe.Logger logger;
+    private final Callback callback;
+
+    private VideoReceiver video;
+    private ControlChannel control;
+    private DatagramSocket audioSocket;
+    private Thread audioThread;
+    private volatile boolean running;
+    private volatile boolean audioPinging;
+    private volatile boolean stopped;
+    private volatile long audioPackets;
+    private long lastIdrRequestMs;
+
+    StreamSession(File filesDir, String host, String sessionUrl, byte[] riKey,
+                  Probe.Logger logger, Callback callback) {
+        this.filesDir = filesDir;
+        this.host = host;
+        this.sessionUrl = sessionUrl;
+        this.riKey = riKey;
+        this.logger = logger;
+        this.callback = callback;
+    }
+
+    /** 在后台线程调用：协商 + 启动全部通道。失败抛异常，调用方负责 stop 清理。 */
+    void start() throws Exception {
+        running = true;
+        callback.onStatus("正在和电脑协商…");
+        Rtsp rtsp = new Rtsp(sessionUrl, host, riKey, logger);
+        Rtsp.Result result = rtsp.handshake();
+        if (stopped) throw new IllegalStateException("用户已退出，取消串流");
+        callback.onStatus("协商完成，正在打开画面通道…");
+
+        boolean videoEncrypted = (result.encryptionEnabled & Rtsp.ENC_VIDEO) != 0;
+        boolean controlEncrypted = (result.encryptionEnabled & Rtsp.ENC_CONTROL_V2) != 0;
+
+        video = new VideoReceiver(host, result.videoPort, result.videoPingPayload, riKey,
+                videoEncrypted, logger, new VideoReceiver.Callback() {
+            @Override
+            public void onFrame(byte[] annexB, long frameIndex, boolean containsIdr) {
+                callback.onFrame(annexB, frameIndex, containsIdr);
+            }
+
+            @Override
+            public void onLoss() {
+                requestIdrThrottled();
+            }
+        });
+        video.start();
+        startAudio(result);
+        if (stopped) throw new IllegalStateException("用户已退出，取消串流");
+
+        rtsp.play();
+        if (stopped) throw new IllegalStateException("用户已退出，取消串流");
+
+        video.startPing();
+        audioPinging = true;
+
+        control = new ControlChannel(host, result.controlPort, result.connectData, riKey,
+                controlEncrypted, logger, new ControlChannel.Callback() {
+            @Override
+            public void onConnected() {
+                logger.log("控制通道已连通");
+                // 主机可能在我们备好前就发过首个 IDR，连通后主动要一帧
+                requestIdrThrottled();
+            }
+
+            @Override
+            public void onMessage(int type, byte[] payload) {
+                // 阶段1 只记录（ControlChannel 内已限频日志）；输入/反馈类消息后续阶段处理
+            }
+
+            @Override
+            public void onTerminated(int code) {
+                if (!stopped) callback.onTerminated("电脑已结束串流（code=" + code + "）");
+            }
+
+            @Override
+            public void onDisconnected(String reason) {
+                if (!stopped) callback.onError(reason);
+            }
+        });
+        control.start();
+        callback.onStatus("等待第一帧画面…");
+    }
+
+    /** 音频 socket：ping 保活 + 排空计数。本批不解码（Opus 解码后续阶段）。 */
+    private void startAudio(Rtsp.Result result) throws Exception {
+        audioSocket = VideoReceiver.bindClientSocket(50000, logger, "audio");
+        audioSocket.setSoTimeout(100);
+        final byte[] pingPayload = VideoReceiver.normalizePingPayload(
+                result.audioPingPayload, logger, "audio");
+        final int audioPort = result.audioPort;
+        audioThread = new Thread(() -> {
+            byte[] ping = new byte[20];
+            System.arraycopy(pingPayload, 0, ping, 0, 16);
+            long seq = 1;
+            long lastPingMs = 0;
+            byte[] buf = new byte[2048];
+            try {
+                InetAddress addr = InetAddress.getByName(host);
+                while (running) {
+                    long now = System.currentTimeMillis();
+                    if (audioPinging && now - lastPingMs >= 500) {
+                        lastPingMs = now;
+                        Crypto.putBe32(ping, 16, seq++);
+                        try {
+                            audioSocket.send(new DatagramPacket(ping, ping.length, addr, audioPort));
+                        } catch (Exception e) {
+                            if (running) logger.log("audio ping 发送失败: " + e);
+                        }
+                    }
+                    try {
+                        DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                        audioSocket.receive(packet);
+                        audioPackets++;
+                        if (audioPackets == 1) {
+                            logger.log("audio 收到第一个音频包 " + packet.getLength()
+                                    + " 字节（本批不解码）");
+                        }
+                    } catch (SocketTimeoutException ignored) {
+                        // 继续循环发 ping
+                    }
+                }
+            } catch (Exception e) {
+                if (running) logger.log("audio 线程异常: " + e);
+            }
+        }, "audio-ping");
+        audioThread.setDaemon(true);
+        audioThread.start();
+        logger.log("音频保活就绪 本地端口=" + audioSocket.getLocalPort()
+                + " 主机=" + host + ":" + audioPort);
+    }
+
+    void requestIdrThrottled() {
+        long now = System.currentTimeMillis();
+        if (now - lastIdrRequestMs < 1000) return;
+        lastIdrRequestMs = now;
+        if (control != null) control.requestIdr();
+    }
+
+    boolean isControlConnected() {
+        return control != null && control.isConnected();
+    }
+
+    VideoReceiver video() {
+        return video;
+    }
+
+    long audioPackets() {
+        return audioPackets;
+    }
+
+    /**
+     * 干净退出：停 ping/控制/收包、关 socket；cancelSession 为 true 时后台调
+     * NVHTTP cancel 结束主机端会话。幂等，可从 UI 线程调。
+     */
+    void stop(boolean cancelSession) {
+        synchronized (this) {
+            if (stopped) return;
+            stopped = true;
+        }
+        running = false;
+        audioPinging = false;
+        if (control != null) control.stop();
+        if (video != null) video.stop();
+        if (audioSocket != null) audioSocket.close();
+        if (audioThread != null) audioThread.interrupt();
+        logger.log("串流通道已停（audioPackets=" + audioPackets + "）");
+        if (cancelSession) {
+            Thread t = new Thread(() -> {
+                try {
+                    Probe probe = new Probe(filesDir, logger);
+                    probe.host = host;
+                    probe.cancel();
+                } catch (Exception e) {
+                    logger.log("cancel 会话失败: " + e.getMessage());
+                }
+            }, "session-cancel");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+}
