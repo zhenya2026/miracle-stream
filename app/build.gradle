@@ -10,8 +10,8 @@ android {
         applicationId 'com.miracle.stream'
         minSdk 26
         targetSdk 34
-        versionCode 31
-        versionName '3.1-menu-mouse-fix'
+        versionCode 32
+        versionName '3.2-live-fix'
     }
 
     signingConfigs {

@@ -38,6 +38,11 @@ interface StreamControl {
 
     void setMuted(boolean muted);
 
+    /** 实时改帧率/分辨率/码率（0=不变）；不支持返回 false。 */
+    default boolean reconfigure(int width, int height, int fps, int bitrateKbps) {
+        return false;
+    }
+
     long audioPackets();
 
     long videoPackets();

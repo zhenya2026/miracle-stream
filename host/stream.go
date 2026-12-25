@@ -250,7 +250,7 @@ func tail(s string, n int) string {
 }
 
 func captureArgs(capture string, p StreamParams) ([]string, string) {
-	scale := fmt.Sprintf("scale=%d:%d,format=nv12", p.Width, p.Height)
+	scale := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,format=nv12", p.Width, p.Height, p.Width, p.Height)
 	switch capture {
 	case "testsrc":
 		return []string{"-re", "-f", "lavfi", "-i",
@@ -369,6 +369,9 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 func (s *StreamManager) videoLoop(ctx context.Context, ffmpeg, enc, capture string, p StreamParams) {
 	allowFallback := capture == "ddagrab"
 	for {
+		s.mu.Lock()
+		p = s.params
+		s.mu.Unlock()
 		vctx, vcancel := context.WithCancel(ctx)
 		s.mu.Lock()
 		s.videoCancel = vcancel
@@ -483,6 +486,30 @@ func (s *StreamManager) startAudio(ctx context.Context, ffmpeg, capture string, 
 	return note
 }
 
+// Reconfigure 实时改帧率/分辨率/码率：更新参数并重启视频管线（约数百毫秒），
+// 会话/UDP 登记/音频不动，手机不断开。
+func (s *StreamManager) Reconfigure(p StreamParams) (map[string]any, error) {
+	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("串流未在进行中")
+	}
+	cur := s.params
+	if p.Width > 0 { cur.Width = p.Width }
+	if p.Height > 0 { cur.Height = p.Height }
+	if p.FPS > 0 { cur.FPS = p.FPS }
+	if p.BitrateKbps > 0 { cur.BitrateKbps = p.BitrateKbps }
+	cur.normalize()
+	s.params = cur
+	s.paceNext = time.Time{}
+	vc := s.videoCancel
+	s.mu.Unlock()
+	log.Printf("实时调整推流：%dx%d@%d %dkbps", cur.Width, cur.Height, cur.FPS, cur.BitrateKbps)
+	if vc != nil { vc() }
+	return map[string]any{"type": "stream_reconfigured", "width": cur.Width,
+		"height": cur.Height, "fps": cur.FPS, "bitrate_kbps": cur.BitrateKbps}, nil
+}
+
 func (s *StreamManager) Stop(reason string) {
 	s.mu.Lock()
 	if !s.running {
@@ -577,7 +604,7 @@ func (s *StreamManager) sendVideo(flags byte, frameID, tsMs uint32, au []byte) {
 	// Pacing：整帧分片瞬间突发会冲爆 WiFi/手机接收缓冲导致随机丢片。
 	// 按码率*1.25 的速率匀速发包（每 4 包校准一次时钟），单帧最多摊开
 	// 约一帧间隔；落后超过 20ms 直接重置节奏，不累积延迟。
-	rate := float64(bitrateKbps) * 1000 / 8 * 1.25 // 字节/秒
+	rate := float64(bitrateKbps) * 1000 / 8 * 2.5 // 字节/秒
 	if rate < 200_000 {
 		rate = 200_000
 	}
@@ -588,8 +615,8 @@ func (s *StreamManager) sendVideo(flags byte, frameID, tsMs uint32, au []byte) {
 			next := s.paceNext
 			s.mu.Unlock()
 			if wait := time.Until(next); wait > 0 {
-				if wait > 20*time.Millisecond {
-					wait = 20 * time.Millisecond
+				if wait > 8*time.Millisecond {
+					wait = 8 * time.Millisecond
 				}
 				time.Sleep(wait)
 			}

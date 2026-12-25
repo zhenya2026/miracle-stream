@@ -190,6 +190,13 @@ public class StreamActivity extends Activity {
     private static final float[] MOUSE_SPEEDS = {0.5f, 0.8f, 1.2f};
     private static final String[] MOUSE_SPEED_LABELS = {"慢", "中", "快"};
     private FrameLayout rootLayout;
+    private int displayMode; // 0完整等比 1铺满裁切 2拉伸铺满
+    private Button displayModeButton;
+    private boolean pickingFile;
+    private final Runnable backgroundDisconnect = () -> {
+        appendLog("切后台超过宽限期，断开串流防发热");
+        stopAndFinish(true);
+    };
     private LinearLayout menuPanel;
     private ScrollView menuScroll; // 右侧半屏抽屉容器
     private int drawerWidthPx;
@@ -258,6 +265,8 @@ public class StreamActivity extends Activity {
         viewOnly = prefs.getBoolean("viewOnly", false);
         perfOverlayOn = prefs.getBoolean("perfOverlay", true);
         lowLatency = prefs.getBoolean("lowLatency", true);
+        displayMode = prefs.getInt("displayMode", 0);
+        if (displayMode < 0 || displayMode > 2) displayMode = 0;
         lockOnExit = getSharedPreferences("helper", MODE_PRIVATE)
                 .getBoolean("lockOnExit", false);
 
@@ -306,9 +315,11 @@ public class StreamActivity extends Activity {
             int w = right - left;
             int h = bottom - top;
             if (w <= 0 || h <= 0) return;
-            float scale = Math.min(w / (float) WIDTH, h / (float) HEIGHT);
-            int vw = Math.round(WIDTH * scale);
-            int vh = Math.round(HEIGHT * scale);
+            float scale = displayMode == 1
+                    ? Math.max(w / (float) WIDTH, h / (float) HEIGHT)
+                    : Math.min(w / (float) WIDTH, h / (float) HEIGHT);
+            int vw = displayMode == 2 ? w : Math.round(WIDTH * scale);
+            int vh = displayMode == 2 ? h : Math.round(HEIGHT * scale);
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
             if (lp.width != vw || lp.height != vh) {
                 lp.width = vw;
@@ -471,16 +482,20 @@ public class StreamActivity extends Activity {
 
         // ---- 显示页：帧率 / 画质 / 流量 / 分辨率 / 缩放 / 性能 ----
         LinearLayout dispPage = tabPages[1];
-        dispPage.addView(menuGroupLabel("帧率（重连生效）"));
+        dispPage.addView(menuGroupLabel("帧率（实时生效）"));
         LinearLayout fpsRow = menuRow();
         for (int i = 0; i < FPS_CHOICES.length; i++) {
             final int fpsChoice = FPS_CHOICES[i];
             fpsButtons[i] = overlayButton(fpsChoice + "帧", v -> {
                 getSharedPreferences("stream", MODE_PRIVATE).edit()
                         .putInt("fps", fpsChoice).apply();
-                Toast.makeText(this, "帧率已调整为 " + fpsChoice + "，重新连接后生效",
+                sessionFps = fpsChoice;
+                boolean live = session != null
+                        && session.reconfigure(0, 0, fpsChoice, 0);
+                Toast.makeText(this, "帧率已调整为 " + fpsChoice
+                        + (live ? "，实时生效" : "，重新连接后生效"),
                         Toast.LENGTH_SHORT).show();
-                appendLog("帧率设置=" + fpsChoice + "（重连生效）");
+                appendLog("帧率设置=" + fpsChoice + (live ? "（实时）" : "（重连）"));
                 refreshMenuLabels();
                 pokeMenu();
             });
@@ -488,7 +503,7 @@ public class StreamActivity extends Activity {
         }
         equalizeRow(fpsRow);
         dispPage.addView(fpsRow);
-        dispPage.addView(menuGroupLabel("预设画质（重连生效）"));
+        dispPage.addView(menuGroupLabel("预设画质（实时生效）"));
         LinearLayout qualityRow = menuRow();
         String[] qualityNames = {"自动", "高清8M", "超清14M", "原画30M", "自定义"};
         for (int i = 0; i < qualityNames.length; i++) {
@@ -502,10 +517,14 @@ public class StreamActivity extends Activity {
                 int kbps = QUALITY_KBPS[idx];
                 getSharedPreferences("stream", MODE_PRIVATE).edit()
                         .putInt("bitrate", kbps).apply();
+                sessionBitrateKbps = kbps;
+                boolean live = session != null
+                        && session.reconfigure(0, 0, 0, kbps);
                 Toast.makeText(this, "画质已调整为「" + qualityNames[idx]
-                        + "」，重新连接后生效", Toast.LENGTH_SHORT).show();
+                        + (live ? "」，实时生效" : "」，重新连接后生效"),
+                        Toast.LENGTH_SHORT).show();
                 appendLog("画质设置=" + qualityNames[idx] + " bitrate=" + kbps
-                        + "Kbps（重连生效）");
+                        + "Kbps" + (live ? "（实时）" : "（重连）"));
                 refreshMenuLabels();
                 pokeMenu();
             });
@@ -518,7 +537,7 @@ public class StreamActivity extends Activity {
         trafficView.setTextColor(Color.argb(220, 180, 200, 220));
         trafficView.setPadding(dp(4), dp(8), 0, 0);
         dispPage.addView(trafficView);
-        dispPage.addView(menuGroupLabel("分辨率（重连生效）"));
+        dispPage.addView(menuGroupLabel("分辨率（实时生效）"));
         LinearLayout resRow = menuRow();
         for (int i = 0; i < RESOLUTION_CHOICES.length; i++) {
             final int w = RESOLUTION_CHOICES[i][0];
@@ -526,7 +545,22 @@ public class StreamActivity extends Activity {
             resolutionButtons[i] = overlayButton(w + "×" + h, v -> {
                 getSharedPreferences("stream", MODE_PRIVATE).edit()
                         .putInt("width", w).putInt("height", h).apply();
-                Toast.makeText(this, "分辨率已调整为 " + w + "×" + h + "，重新连接后生效",
+                WIDTH = w;
+                HEIGHT = h;
+                surfaceView.getHolder().setFixedSize(w, h);
+                synchronized (codecLock) {
+                    releaseCodecLocked();
+                    sps = null;
+                    pps = null;
+                    awaitingIdr = true;
+                    pendingFrame = null;
+                    firstRendered = false;
+                }
+                applyDisplayLayout();
+                boolean live = session != null
+                        && session.reconfigure(w, h, 0, 0);
+                Toast.makeText(this, "分辨率已调整为 " + w + "×" + h
+                        + (live ? "，实时生效" : "，重新连接后生效"),
                         Toast.LENGTH_SHORT).show();
                 appendLog("分辨率设置=" + w + "x" + h + "（重连生效）");
                 refreshMenuLabels();
@@ -537,11 +571,18 @@ public class StreamActivity extends Activity {
         equalizeRow(resRow);
         dispPage.addView(resRow);
         LinearLayout dispRow = menuRow();
-        dispRow.addView(overlayButton("缩放：完整显示", v -> {
-            Toast.makeText(this, "缩放固定为完整显示：按原始比例适配屏幕，不裁切、不拉伸变形",
-                    Toast.LENGTH_LONG).show();
+        displayModeButton = overlayButton(displayModeLabel(), v -> {
+            displayMode = (displayMode + 1) % 3;
+            getSharedPreferences("stream", MODE_PRIVATE).edit()
+                    .putInt("displayMode", displayMode).apply();
+            displayModeButton.setText(displayModeLabel());
+            applyDisplayLayout();
+            Toast.makeText(this, displayModeLabel() + "，实时生效",
+                    Toast.LENGTH_SHORT).show();
+            appendLog("显示方式=" + displayModeLabel());
             pokeMenu();
-        }));
+        });
+        dispRow.addView(displayModeButton);
         perfButton = overlayButton("", v -> {
             perfOverlayOn = !perfOverlayOn;
             getSharedPreferences("stream", MODE_PRIVATE).edit()
@@ -992,6 +1033,35 @@ public class StreamActivity extends Activity {
         if (hasFocus) hideSystemBars();
     }
 
+    private String displayModeLabel() {
+        return displayMode == 1 ? "显示：铺满裁切"
+                : displayMode == 2 ? "显示：拉伸铺满" : "显示：完整等比";
+    }
+
+    /** 按当前显示方式立即重排画面（实时生效）。 */
+    private void applyDisplayLayout() {
+        if (rootLayout == null || surfaceView == null) return;
+        int w = rootLayout.getWidth();
+        int h = rootLayout.getHeight();
+        if (w <= 0 || h <= 0) return;
+        float scale = displayMode == 1
+                ? Math.max(w / (float) WIDTH, h / (float) HEIGHT)
+                : Math.min(w / (float) WIDTH, h / (float) HEIGHT);
+        FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
+        lp.width = displayMode == 2 ? w : Math.round(WIDTH * scale);
+        lp.height = displayMode == 2 ? h : Math.round(HEIGHT * scale);
+        lp.gravity = Gravity.CENTER;
+        surfaceView.setLayoutParams(lp);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        handler.removeCallbacks(backgroundDisconnect);
+        hideSystemBars();
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
@@ -1002,8 +1072,15 @@ public class StreamActivity extends Activity {
             return;
         }
         if (!isFinishing() && sessionStarted) {
-            appendLog("应用切换至后台，立即断开串流");
-            stopAndFinish(true);
+            if (pickingFile) {
+                appendLog("正在选择文件，保持串流连接");
+                return;
+            }
+            // 系统弹窗/权限框/键盘切换也会触发 onPause，宽限 5 秒内回来不断开；
+            // 真切后台超过宽限才断，防发热。
+            appendLog("应用切换至后台，5 秒宽限后断开");
+            handler.removeCallbacks(backgroundDisconnect);
+            handler.postDelayed(backgroundDisconnect, 5000);
         }
     }
 
@@ -2158,6 +2235,7 @@ public class StreamActivity extends Activity {
                         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                         intent.addCategory(Intent.CATEGORY_OPENABLE);
                         intent.setType("*/*");
+                        pickingFile = true;
                         startActivityForResult(intent, REQ_PICK_FILE);
                     } else {
                         Toast.makeText(this, "正在获取计算机文件列表…", Toast.LENGTH_SHORT).show();
@@ -2190,7 +2268,19 @@ public class StreamActivity extends Activity {
                             (done, total, percent, bps) ->
                                     runOnUiThread(() -> updateTransferText(
                                             done, total, percent, bps)),
-                            transferCallback());
+                            new HelperClient.SimpleCallback() {
+                                @Override
+                                public void onSuccess(String message) {
+                                    String saved = saveToDownloads(dest, safe);
+                                    finishTransfer(true, message
+                                            + "，已保存到" + saved);
+                                }
+
+                                @Override
+                                public void onError(String message) {
+                                    finishTransfer(false, message);
+                                }
+                            });
                 })
                 .setNegativeButton("取消", null)
                 .show();
@@ -2199,6 +2289,8 @@ public class StreamActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        pickingFile = false;
+        handler.removeCallbacks(backgroundDisconnect);
         if (requestCode != REQ_PICK_FILE || resultCode != RESULT_OK
                 || data == null || data.getData() == null) return;
         if (!ensureHelper()) return;
@@ -2241,6 +2333,33 @@ public class StreamActivity extends Activity {
         }, "file-send");
         t.setDaemon(true);
         t.start();
+    }
+
+    /** 接收文件另存到系统「下载」目录，文件管理器里能直接找到。 */
+    private String saveToDownloads(File src, String name) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                android.content.ContentValues cv =
+                        new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
+                Uri uri = getContentResolver().insert(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        cv);
+                if (uri != null) {
+                    try (InputStream in = new java.io.FileInputStream(src);
+                         java.io.OutputStream out =
+                                 getContentResolver().openOutputStream(uri)) {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    return "下载目录/" + name;
+                }
+            } catch (Exception e) {
+                appendLog("保存到下载目录失败: " + e);
+            }
+        }
+        return src.getAbsolutePath();
     }
 
     private long querySize(Uri uri) {

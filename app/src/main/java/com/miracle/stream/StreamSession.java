@@ -34,7 +34,7 @@ final class StreamSession implements StreamControl {
         void onControlMessage(JSONObject msg);
     }
 
-    private static final long MOUSE_FLUSH_MS = 16;   // 相对移动合并 ≈60Hz
+    private static final long MOUSE_FLUSH_MS = 8;   // 相对移动合并 ≈60Hz
     private static final long GAMEPAD_FLUSH_MS = 20; // 手柄合并 50Hz
     private static final long GAMEPAD_KEEPALIVE_MS = 1000;
     private static final long PING_INTERVAL_MS = 5000;
@@ -44,10 +44,10 @@ final class StreamSession implements StreamControl {
     private final String pairingCode;
     private final Probe.Logger logger;
     private final StreamControl.Callback callback;
-    private final int width;
-    private final int height;
-    private final int fps;
-    private final int bitrateKbps;
+    private volatile int width;
+    private volatile int height;
+    private volatile int fps;
+    private volatile int bitrateKbps;
 
     private VideoReceiver video;
     private AudioReceiver audio;
@@ -259,6 +259,29 @@ final class StreamSession implements StreamControl {
     }
 
     /** 任意线程可调：入队后由写线程发出（UI 线程不碰 socket）。 */
+    @Override
+    public boolean reconfigure(int width, int height, int fps, int bitrateKbps) {
+        if (!controlConnected || stopped) return false;
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "reconfigure");
+            if (width > 0) msg.put("width", width);
+            if (height > 0) msg.put("height", height);
+            if (fps > 0) msg.put("fps", fps);
+            if (bitrateKbps > 0) msg.put("bitrate_kbps", bitrateKbps);
+            sendControlMessage(msg);
+            if (width > 0) this.width = width;
+            if (height > 0) this.height = height;
+            if (fps > 0) this.fps = fps;
+            if (bitrateKbps > 0) this.bitrateKbps = bitrateKbps;
+            logger.log("已请求实时调整 " + width + "x" + height + "x" + fps
+                    + " 码率" + bitrateKbps);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     void sendControlMessage(JSONObject msg) {
         if (controlConnected && !stopped) outQueue.offer(Protocol.encodeJsonLine(msg));
     }

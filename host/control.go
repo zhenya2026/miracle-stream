@@ -258,6 +258,16 @@ func (c *connHandler) dispatch(msg map[string]any) bool {
 	case "stop_stream", "stream_stop":
 		h.stream.Stop("手机请求停止")
 		c.send(map[string]any{"type": "stream_ended", "reason": "已停止"})
+	case "reconfigure":
+		params := StreamParams{Width: int(numOr(msg, "width", 0)),
+			Height: int(numOr(msg, "height", 0)), FPS: int(numOr(msg, "fps", 0)),
+			BitrateKbps: int(numOr(msg, "bitrate_kbps", 0))}
+		res, err := h.stream.Reconfigure(params)
+		if err != nil {
+			c.sendErr("reconfigure_failed", err.Error())
+		} else {
+			c.send(res)
+		}
 	case "request_idr":
 		h.stream.RequestIDR()
 	case "watch_foreground":
