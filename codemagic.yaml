@@ -77,5 +77,25 @@ workflows:
             echo "APK 异常小，构建不可信"
             exit 1
           fi
+      - name: 交叉编译电脑端 host（Windows exe）
+        script: |
+          set -euo pipefail
+          if ! command -v go >/dev/null 2>&1; then
+            if command -v brew >/dev/null 2>&1; then
+              brew install go
+            else
+              GO_VERSION=1.22.5
+              curl -fsSL -o /tmp/go.tar.gz "https://go.dev/dl/go${GO_VERSION}.darwin-arm64.tar.gz"
+              tar -C /tmp -xzf /tmp/go.tar.gz
+              export PATH="/tmp/go/bin:$PATH"
+            fi
+          fi
+          go version
+          cd host
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o ../miracle-host.exe .
+          cd ..
+          test -s miracle-host.exe
+          echo "miracle-host.exe 大小: $(wc -c < miracle-host.exe | tr -d ' ') 字节"
     artifacts:
       - app/build/outputs/apk/debug/*.apk
+      - miracle-host.exe
