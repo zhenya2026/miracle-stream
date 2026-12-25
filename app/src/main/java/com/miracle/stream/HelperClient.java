@@ -9,6 +9,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,10 @@ import javax.crypto.spec.SecretKeySpec;
  * 电脑主机小助手功能客户端（文件互传 / 剪贴板 / 手机麦克风 / 远程关机），
  * 与串流共用同一电脑端程序、同一 TCP 端口 47990、同一口令 HMAC 鉴权，
  * 协议见 host/PROTOCOL.md 与 Protocol.java。
+ *
+ * <p>路由：候选地址里局域网地址（私网 IP/.local）优先直连（同一 WiFi 高速），
+ * 连不上或鉴权不过再自动切远程地址（域名/公网 IP）；实际走的路线经
+ * Callback.onRoute 回报界面。文件传输进度带实时速度。
  *
  * <p>每项操作开一条独立连接（hello → auth → 命令），避免大文件堵住串流输入；
  * 全部在后台线程执行，回调在后台线程触发，界面层需自行切主线程。
@@ -54,6 +59,9 @@ final class HelperClient {
 
         /** getClipboard() 无参适配接口的结果。 */
         default void onClipboardText(String text) { }
+
+        /** 实际连通的路线：routeLabel=局域网直连/远程连接，host=实际地址。 */
+        default void onRoute(String routeLabel, String host) { }
     }
 
     interface SimpleCallback {
@@ -63,7 +71,8 @@ final class HelperClient {
     }
 
     interface ProgressCallback {
-        void onProgress(long doneBytes, long totalBytes, int percent);
+        void onProgress(long doneBytes, long totalBytes, int percent,
+                        long bytesPerSecond);
     }
 
     interface ListCallback {
@@ -91,13 +100,16 @@ final class HelperClient {
     }
 
     private static final int CONTROL_PORT = 47990;
-    private static final int CONNECT_TIMEOUT_MS = 5000;
+    private static final int LAN_CONNECT_TIMEOUT_MS = 2000;
+    private static final int REMOTE_CONNECT_TIMEOUT_MS = 6000;
     private static final int IO_TIMEOUT_MS = 30000;
     private static final int MAX_LINE_BYTES = 4 * 1024 * 1024;
     private static final int CHUNK = 256 * 1024;
 
-    private final String host;
+    private final List<String> candidates;
     private final String token;
+    private volatile String lastRouteLabel = "";
+    private volatile String lastRouteHost = "";
     private final Logger logger;
     private final Callback callback;
     private final ExecutorService executor;
@@ -107,7 +119,22 @@ final class HelperClient {
     private volatile boolean micActive;
 
     HelperClient(String host, String token, Logger logger, Callback callback) {
-        this.host = host;
+        this(java.util.Collections.singletonList(host), token, logger, callback);
+    }
+
+    /** candidates：同一台电脑的候选地址（局域网 IP、当前会话地址、远程域名等），
+     *  连接时自动局域网优先、远程兜底。 */
+    HelperClient(List<String> candidates, String token, Logger logger,
+                 Callback callback) {
+        List<String> list = new ArrayList<>();
+        if (candidates != null) {
+            for (String c : candidates) {
+                if (c == null) continue;
+                String t = c.trim();
+                if (!t.isEmpty() && !list.contains(t)) list.add(t);
+            }
+        }
+        this.candidates = list;
         this.token = token == null ? "" : token.trim();
         this.logger = logger != null ? logger : line -> { };
         this.callback = callback != null ? callback : new Callback() {
@@ -157,7 +184,7 @@ final class HelperClient {
             }
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             long sent = 0;
-            long lastReport = 0;
+            SpeedTracker speed = new SpeedTracker();
             byte[] buf = new byte[CHUNK];
             try (InputStream in = new FileInputStream(file)) {
                 int n;
@@ -165,9 +192,9 @@ final class HelperClient {
                     conn.out.write(buf, 0, n);
                     sha.update(buf, 0, n);
                     sent += n;
-                    if (progress != null && (sent - lastReport >= CHUNK || sent == size)) {
-                        lastReport = sent;
-                        progress.onProgress(sent, size, percent(sent, size));
+                    if (progress != null && speed.shouldReport(sent, size)) {
+                        progress.onProgress(sent, size, percent(sent, size),
+                                speed.bytesPerSecond(sent));
                     }
                 }
             }
@@ -179,6 +206,56 @@ final class HelperClient {
             }
             return strField(done, "message", "已发送到电脑：" + file.getName());
         });
+    }
+
+    /** 流式发送（不整文件读进内存，大文件也行）；in 由调用方在回调后关闭。 */
+    void sendStream(String fileName, long size, InputStream in,
+                    ProgressCallback progress, SimpleCallback cb) {
+        final String name = fileName == null || fileName.trim().isEmpty()
+                ? "miracle-file" : new File(fileName).getName();
+        run("发送文件", cb, conn -> {
+            if (size < 0) throw new IOException("不知道文件大小，无法发送");
+            conn.sendJson("{\"type\":\"upload\",\"name\":" + jsonString(name)
+                    + ",\"size\":" + size + "}");
+            String ready = conn.readJsonChecked();
+            if (!"ready".equals(strField(ready, "type", ""))) {
+                throw new IOException("电脑未就绪：" + ready);
+            }
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            long sent = 0;
+            SpeedTracker speed = new SpeedTracker();
+            byte[] buf = new byte[CHUNK];
+            int n;
+            while (sent < size && (n = in.read(buf, 0,
+                    (int) Math.min(buf.length, size - sent))) > 0) {
+                conn.out.write(buf, 0, n);
+                sha.update(buf, 0, n);
+                sent += n;
+                if (progress != null && speed.shouldReport(sent, size)) {
+                    progress.onProgress(sent, size, percent(sent, size),
+                            speed.bytesPerSecond(sent));
+                }
+            }
+            if (sent != size) {
+                throw new IOException("文件读取中断，已发送 " + sent + "/" + size);
+            }
+            conn.out.flush();
+            String done = conn.readJsonChecked();
+            String remoteSha = strField(done, "sha256", "");
+            if (!remoteSha.isEmpty() && !remoteSha.equals(hex(sha.digest()))) {
+                throw new IOException("文件校验不一致，传输可能损坏，请重试");
+            }
+            return strField(done, "message", "已发送到电脑：" + name);
+        });
+    }
+
+    /** 最近一次连通的路线（局域网直连/远程连接），没连过为空。 */
+    String lastRouteLabel() {
+        return lastRouteLabel;
+    }
+
+    String lastRouteHost() {
+        return lastRouteHost;
     }
 
     void listFiles(ListCallback cb) {
@@ -216,7 +293,7 @@ final class HelperClient {
             File part = new File(target.getAbsolutePath() + ".part");
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             long got = 0;
-            long lastReport = 0;
+            SpeedTracker speed = new SpeedTracker();
             byte[] buf = new byte[CHUNK];
             try (OutputStream out = new FileOutputStream(part)) {
                 while (got < size) {
@@ -225,9 +302,9 @@ final class HelperClient {
                     out.write(buf, 0, n);
                     sha.update(buf, 0, n);
                     got += n;
-                    if (progress != null && (got - lastReport >= CHUNK || got == size)) {
-                        lastReport = got;
-                        progress.onProgress(got, size, percent(got, size));
+                    if (progress != null && speed.shouldReport(got, size)) {
+                        progress.onProgress(got, size, percent(got, size),
+                                speed.bytesPerSecond(got));
                     }
                 }
             }
@@ -509,27 +586,137 @@ final class HelperClient {
         return m;
     }
 
+    /**
+     * 路由选择：候选地址按局域网优先排序逐个试（连通+鉴权都过才算数），
+     * 同一 WiFi 走局域网直连高速，不在同一 WiFi 局域网地址连不上/鉴权不过
+     * 就自动切远程地址正常传输。VPN 把局域网劫走时也会自动落到远程。
+     */
     private Conn connect() throws Exception {
+        if (candidates.isEmpty()) throw new IOException("没有电脑地址");
+        List<String> ordered = orderedCandidates();
+        Exception lastError = null;
+        for (String candidate : ordered) {
+            try {
+                return connectOne(candidate);
+            } catch (Exception e) {
+                lastError = e;
+                if (ordered.size() > 1) {
+                    logger.log("路线 " + candidate + " 不通（" + friendly(e)
+                            + "），试下一条");
+                }
+            }
+        }
+        throw lastError != null ? lastError : new IOException("连接电脑失败");
+    }
+
+    /** 局域网候选（私网 IP/.local/解析到私网）排前面，远程候选排后面。 */
+    private List<String> orderedCandidates() {
+        List<String> lan = new ArrayList<>();
+        List<String> remote = new ArrayList<>();
+        for (String c : candidates) {
+            (looksLan(c) ? lan : remote).add(c);
+        }
+        lan.addAll(remote);
+        return lan;
+    }
+
+    /** 不做 DNS 的快速判断：字面私网 IP 或 .local 结尾算局域网。 */
+    static boolean looksLan(String host) {
+        if (host == null) return false;
+        String h = host.trim().toLowerCase(java.util.Locale.US);
+        if (h.endsWith(".local")) return true;
+        int[] ip = parseIpv4(h);
+        return ip != null && isPrivateIpv4(ip);
+    }
+
+    private static int[] parseIpv4(String h) {
+        String[] parts = h.split("\\.");
+        if (parts.length != 4) return null;
+        int[] ip = new int[4];
+        for (int i = 0; i < 4; i++) {
+            try {
+                ip[i] = Integer.parseInt(parts[i]);
+            } catch (NumberFormatException e) {
+                return null;
+            }
+            if (ip[i] < 0 || ip[i] > 255) return null;
+        }
+        return ip;
+    }
+
+    private static boolean isPrivateIpv4(int[] ip) {
+        return ip[0] == 10
+                || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31)
+                || (ip[0] == 192 && ip[1] == 168)
+                || (ip[0] == 169 && ip[1] == 254)
+                || ip[0] == 127;
+    }
+
+    private Conn connectOne(String candidate) throws Exception {
+        InetAddress address = InetAddress.getByName(candidate);
+        boolean lan = address.isSiteLocalAddress() || address.isLinkLocalAddress()
+                || address.isLoopbackAddress();
         Socket socket = new Socket();
-        socket.connect(new InetSocketAddress(host, CONTROL_PORT), CONNECT_TIMEOUT_MS);
+        socket.setReceiveBufferSize(1024 * 1024);
+        socket.setSendBufferSize(1024 * 1024);
+        socket.connect(new InetSocketAddress(address, CONTROL_PORT),
+                lan ? LAN_CONNECT_TIMEOUT_MS : REMOTE_CONNECT_TIMEOUT_MS);
         socket.setTcpNoDelay(true);
         socket.setSoTimeout(IO_TIMEOUT_MS);
         Conn conn = new Conn(socket);
-        String hello = conn.readJsonRaw();
-        if (!"hello".equals(strField(hello, "type", ""))) {
+        try {
+            String hello = conn.readJsonRaw();
+            if (!"hello".equals(strField(hello, "type", ""))) {
+                throw new IOException("对方不是奇迹串流电脑端（没回 hello）");
+            }
+            String nonce = strField(hello, "nonce", "");
+            conn.sendJson("{\"type\":\"auth\",\"hmac\":\""
+                    + authHmacHex(token, nonce) + "\"}");
+            String reply = conn.readJsonRaw();
+            if (!"auth_ok".equals(strField(reply, "type", ""))) {
+                throw new IOException(strField(reply, "message",
+                        "配对口令鉴权失败，请核对电脑上显示的配对码/口令"));
+            }
+        } catch (Exception e) {
             conn.close();
-            throw new IOException("对方不是奇迹串流电脑端（没回 hello）");
+            throw e;
         }
-        String nonce = strField(hello, "nonce", "");
-        conn.sendJson("{\"type\":\"auth\",\"hmac\":\""
-                + authHmacHex(token, nonce) + "\"}");
-        String reply = conn.readJsonRaw();
-        if (!"auth_ok".equals(strField(reply, "type", ""))) {
-            conn.close();
-            throw new IOException(strField(reply, "message",
-                    "配对口令鉴权失败，请核对电脑上显示的配对码/口令"));
-        }
+        lastRouteLabel = lan ? "局域网直连" : "远程连接";
+        lastRouteHost = candidate;
+        logger.log("已连通电脑 " + candidate + "（" + lastRouteLabel + "）");
+        callback.onRoute(lastRouteLabel, candidate);
         return conn;
+    }
+
+    /** 传输速度：最近窗口的平滑速度，进度最多约 5 次/秒上报。 */
+    private static final class SpeedTracker {
+        private final long startMs = System.currentTimeMillis();
+        private long lastReportMs;
+        private long lastBytes;
+        private double emaBps;
+
+        boolean shouldReport(long done, long total) {
+            long now = System.currentTimeMillis();
+            if (done >= total || now - lastReportMs >= 200) {
+                lastReportMs = now;
+                return true;
+            }
+            return false;
+        }
+
+        long bytesPerSecond(long done) {
+            long now = System.currentTimeMillis();
+            long dt = now - startMs;
+            double instant = dt > 0 ? done * 1000.0 / dt : 0;
+            if (lastBytes > 0 && now > lastReportMs - 200) {
+                // 用全程平均做底、指数平滑防抖
+                emaBps = emaBps == 0 ? instant : emaBps * 0.6 + instant * 0.4;
+            } else {
+                emaBps = instant;
+            }
+            lastBytes = done;
+            return (long) emaBps;
+        }
     }
 
     static String authHmacHex(String pairingCode, String nonce) throws Exception {

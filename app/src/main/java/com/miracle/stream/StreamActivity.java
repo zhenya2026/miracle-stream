@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Environment;
 import android.provider.OpenableColumns;
 import android.widget.EditText;
+import android.widget.ProgressBar;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -128,6 +129,11 @@ public class StreamActivity extends Activity {
     // 电脑主机程序通道（文件/剪贴板/麦克风/关机），接口见 ensureHelper 处注释
     private HelperClient helper;
     private String helperToken = "";
+    private String helperKey = "";
+    private volatile String transferRoute = "";
+    private AlertDialog transferDialog;
+    private TextView transferText;
+    private ProgressBar transferBar;
     private boolean clipboardAuto;
     private String lastSyncedClipboard;
     private boolean expectingClipboardPull;
@@ -148,6 +154,7 @@ public class StreamActivity extends Activity {
     private int stickyModifiers; // Shift1 Ctrl2 Alt4 Meta8
     private final java.util.Map<Integer, Button> modifierButtons = new java.util.HashMap<>();
     private Button mouseSpeedButton;
+    private Button skinButton;
     private Button fpsButton;
     private Button bitrateButton;
     private final Runnable hideMenuRunnable = () -> setMenuVisible(false);
@@ -320,6 +327,20 @@ public class StreamActivity extends Activity {
             floatButton.setVisibility(View.GONE); // 别挡编辑模式右上「完成」
             Toast.makeText(this, "拖动按键改位置，点右上「完成」保存", Toast.LENGTH_LONG).show();
         }));
+        skinButton = overlayButton(gsMode ? "手柄皮肤✕"
+                : "手柄皮肤:" + gamepadOverlay.skinName(), v -> {
+            if (gsUnsupported("手柄皮肤")) return;
+            int next = (gamepadOverlay.skin() + 1) % GamepadOverlay.SKIN_NAMES.length;
+            gamepadOverlay.setSkin(next);
+            skinButton.setText("手柄皮肤:" + gamepadOverlay.skinName());
+            setInputMode(MODE_GAMEPAD);
+            Toast.makeText(this, "已切 " + gamepadOverlay.skinName()
+                    + " 皮肤（键位可拖拽自定义，各皮肤分别保存）",
+                    Toast.LENGTH_SHORT).show();
+            appendLog("手柄皮肤=" + gamepadOverlay.skinName());
+            pokeMenu();
+        });
+        row1.addView(skinButton);
         row1.addView(overlayButton("⌨ 键盘", v -> {
             setMenuVisible(false);
             setKeyboardOpen(!keyboardOpen);
@@ -1176,6 +1197,17 @@ public class StreamActivity extends Activity {
         }
 
         @Override
+        public void onRoute(String routeLabel, String routeHost) {
+            transferRoute = routeLabel;
+            appendLog("文件/主机通道路线：" + routeLabel + " " + routeHost);
+            if ("局域网直连".equals(routeLabel)) {
+                getSharedPreferences("route", MODE_PRIVATE).edit()
+                        .putString("lanHost", routeHost).apply();
+            }
+            runOnUiThread(() -> updateTransferText(-1, -1, -1, -1));
+        }
+
+        @Override
         public void onFileList(List<String> files) {
             runOnUiThread(() -> showRemoteFileList(files));
         }
@@ -1209,10 +1241,31 @@ public class StreamActivity extends Activity {
             showTokenDialog();
             return false;
         }
-        if (helper == null || !token.equals(helperToken)) {
+        // 路由候选：记住的局域网地址 + 当前会话地址 + 记住的远程地址。
+        // HelperClient 自动局域网优先（同一 WiFi 高速直传），不通切远程。
+        java.util.List<String> candidates = new java.util.ArrayList<>();
+        String lanHost = getSharedPreferences("route", MODE_PRIVATE)
+                .getString("lanHost", "").trim();
+        if (lanHost.isEmpty()) {
+            String probeIp = getSharedPreferences("probe", MODE_PRIVATE)
+                    .getString("ip", "").trim();
+            if (HelperClient.looksLan(probeIp)) lanHost = probeIp;
+        }
+        if (!lanHost.isEmpty()) candidates.add(lanHost);
+        if (!host.isEmpty() && !candidates.contains(host)) candidates.add(host);
+        String remoteHost = getSharedPreferences("remote", MODE_PRIVATE)
+                .getString("host", "").trim();
+        if (!remoteHost.isEmpty() && !candidates.contains(remoteHost)) {
+            candidates.add(remoteHost);
+        }
+        String key = token + "|" + candidates;
+        if (helper == null || !key.equals(helperKey)) {
             helperToken = token;
-            helper = new HelperClient(host, token, this::appendLog, helperCallback);
-            appendLog("主机通道已创建 host=" + host);
+            helperKey = key;
+            helper = new HelperClient(candidates, token, this::appendLog,
+                    helperCallback);
+            appendLog("主机通道已创建 候选地址=" + candidates
+                    + "（局域网优先，不通自动切远程）");
         }
         return true;
     }
@@ -1233,6 +1286,7 @@ public class StreamActivity extends Activity {
                     getSharedPreferences("helper", MODE_PRIVATE).edit()
                             .putString("token", token).apply();
                     helper = null;
+                    helperKey = "";
                     if (ensureHelper()) {
                         helper.ping();
                         Toast.makeText(this, "口令已保存，正在测试连接…",
@@ -1249,6 +1303,8 @@ public class StreamActivity extends Activity {
         if (!ensureHelper()) return;
         new AlertDialog.Builder(this)
                 .setTitle("文件互传")
+                .setMessage("同一 WiFi 自动走局域网高速直传；"
+                        + "不在同一 WiFi 自动走远程连接。")
                 .setItems(new String[]{"发送文件到电脑", "从电脑接收文件"}, (d, which) -> {
                     if (which == 0) {
                         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -1280,9 +1336,13 @@ public class StreamActivity extends Activity {
                     // 防路径穿越：只取文件名部分
                     String safe = new File(name).getName();
                     File dest = new File(dir, safe);
-                    Toast.makeText(this, "正在接收 " + safe + "…", Toast.LENGTH_SHORT).show();
                     appendLog("接收文件 " + safe + " -> " + dest.getAbsolutePath());
-                    helper.downloadFile(name, dest);
+                    showTransferProgress("正在接收 " + safe);
+                    helper.downloadFile(name, dest,
+                            (done, total, percent, bps) ->
+                                    runOnUiThread(() -> updateTransferText(
+                                            done, total, percent, bps)),
+                            transferCallback());
                 })
                 .setNegativeButton("取消", null)
                 .show();
@@ -1298,19 +1358,164 @@ public class StreamActivity extends Activity {
         Thread t = new Thread(() -> {
             try {
                 String name = queryDisplayName(uri);
-                byte[] bytes = readAllBytes(uri);
-                appendLog("发送文件 " + name + "（" + bytes.length + " 字节）到电脑");
-                runOnUiThread(() -> Toast.makeText(this,
-                        "正在发送 " + name + "…", Toast.LENGTH_SHORT).show());
-                helper.sendFile(name, bytes);
+                long size = querySize(uri);
+                appendLog("发送文件 " + name + "（" + size + " 字节）到电脑");
+                runOnUiThread(() -> showTransferProgress("正在发送 " + name));
+                if (size >= 0) {
+                    InputStream in = getContentResolver().openInputStream(uri);
+                    if (in == null) throw new IllegalStateException("打不开这个文件");
+                    helper.sendStream(name, size, in,
+                            (done, total, percent, bps) ->
+                                    runOnUiThread(() -> updateTransferText(
+                                            done, total, percent, bps)),
+                            new HelperClient.SimpleCallback() {
+                                @Override
+                                public void onSuccess(String message) {
+                                    closeQuietly(in);
+                                    finishTransfer(true, message);
+                                }
+
+                                @Override
+                                public void onError(String message) {
+                                    closeQuietly(in);
+                                    finishTransfer(false, message);
+                                }
+                            });
+                } else {
+                    // 拿不到大小才整读内存（32MB 上限），正常文件走流式不限大小
+                    byte[] bytes = readAllBytes(uri);
+                    helper.sendFile(name, bytes);
+                }
             } catch (Exception e) {
                 appendLog("发送文件失败: " + e.getMessage());
-                runOnUiThread(() -> Toast.makeText(this,
-                        "发送失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+                finishTransfer(false, "发送失败：" + e.getMessage());
             }
         }, "file-send");
         t.setDaemon(true);
         t.start();
+    }
+
+    private long querySize(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !c.isNull(idx)) return c.getLong(idx);
+            }
+        } catch (Exception ignored) {
+        }
+        return -1;
+    }
+
+    private static void closeQuietly(InputStream in) {
+        try {
+            in.close();
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------- 传输进度弹窗（路线 + 进度 + 速度） ----------
+
+    private HelperClient.SimpleCallback transferCallback() {
+        return new HelperClient.SimpleCallback() {
+            @Override
+            public void onSuccess(String message) {
+                finishTransfer(true, message);
+            }
+
+            @Override
+            public void onError(String message) {
+                finishTransfer(false, message);
+            }
+        };
+    }
+
+    private void showTransferProgress(String title) {
+        dismissTransfer();
+        transferRoute = "";
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+        transferText = new TextView(this);
+        transferText.setText("正在选择路线：优先局域网直连，不通自动切远程…");
+        transferText.setTextSize(15);
+        box.addView(transferText);
+        transferBar = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        transferBar.setMax(100);
+        transferBar.setProgress(0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = pad / 2;
+        box.addView(transferBar, lp);
+        transferDialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(box)
+                .setNegativeButton("后台继续", (d, w) -> dismissTransfer())
+                .setCancelable(true)
+                .show();
+    }
+
+    /** done<0 表示只刷新路线行（onRoute 回调）。 */
+    private void updateTransferText(long done, long total, int percent, long bps) {
+        if (transferDialog == null || !transferDialog.isShowing()
+                || transferText == null) return;
+        String route = transferRoute.isEmpty()
+                ? "正在选择路线：优先局域网直连，不通自动切远程…"
+                : ("局域网直连".equals(transferRoute)
+                        ? "🏠 局域网直连（同一 WiFi）" : "🌐 远程连接");
+        if (done < 0) {
+            transferText.setText(route);
+            return;
+        }
+        if (transferBar != null) transferBar.setProgress(Math.max(0, percent));
+        String eta = "";
+        if (bps > 0 && total > done) {
+            long sec = (total - done) / bps;
+            eta = " · 还需约 " + (sec >= 60 ? (sec / 60) + " 分 " + (sec % 60) + " 秒"
+                    : sec + " 秒");
+        }
+        transferText.setText(route + "\n" + percent + "% · "
+                + formatBytes(done) + " / " + formatBytes(total)
+                + " · " + formatSpeed(bps) + eta);
+    }
+
+    private void finishTransfer(boolean ok, String message) {
+        appendLog("文件传输" + (ok ? "完成 " : "失败 ") + message
+                + (transferRoute.isEmpty() ? "" : "（" + transferRoute + "）"));
+        runOnUiThread(() -> {
+            dismissTransfer();
+            Toast.makeText(this, (ok ? "" : "失败：") + message,
+                    Toast.LENGTH_LONG).show();
+        });
+    }
+
+    private void dismissTransfer() {
+        if (transferDialog != null) {
+            try {
+                transferDialog.dismiss();
+            } catch (Exception ignored) {
+            }
+            transferDialog = null;
+        }
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) {
+            return String.format(Locale.US, "%.1f MB", bytes / 1048576.0);
+        }
+        return String.format(Locale.US, "%.2f GB", bytes / 1073741824.0);
+    }
+
+    private static String formatSpeed(long bps) {
+        if (bps <= 0) return "测速中…";
+        if (bps < 1024 * 1024) {
+            return String.format(Locale.US, "%.0f KB/s", bps / 1024.0);
+        }
+        return String.format(Locale.US, "%.1f MB/s", bps / 1048576.0);
     }
 
     private String queryDisplayName(Uri uri) {

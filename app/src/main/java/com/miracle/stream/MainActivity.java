@@ -587,6 +587,11 @@ public class MainActivity extends Activity {
         scanning = false;
         stopScanners();
         getSharedPreferences("probe", MODE_PRIVATE).edit().putString("ip", ip).apply();
+        if (!remote) {
+            // 记住局域网地址：文件互传同一 WiFi 时优先走它直连高速
+            getSharedPreferences("route", MODE_PRIVATE).edit()
+                    .putString("lanHost", ip).apply();
+        }
         busy = true;
         setStatus("正在连接 " + name + (remote ? "（远程）" : "") + "…", true);
         executor.execute(() -> {

@@ -31,6 +31,12 @@ import java.util.Map;
  *
  * 编辑模式：拖任意键改位置，松手即存 SharedPreferences（相对坐标，换分辨率不丢）；
  * 顶部「完成 / 恢复默认」在本层内绘制并处理点击。
+ *
+ * 皮肤三套（选择保存，每套各自保存拖拽布局，互不覆盖）：
+ *   Xbox：ABXY（A下B右X左Y上）、LB/RB、LT/RT、View/Menu、非对称摇杆；
+ *   PS：△○✕□（△上○右✕下□左）、L1/R1、L2/R2、Share/Options、对称双摇杆；
+ *   Switch：ABXY 位置互换（A右B下X上Y左）、L/R、ZL/ZR、-/+、非对称摇杆。
+ * 皮肤只改命名/配色/默认布局，按键位掩码不变（A 键永远发 BTN_A 等）。
  */
 final class GamepadOverlay extends View {
     interface Listener {
@@ -49,13 +55,19 @@ final class GamepadOverlay extends View {
 
     private enum Kind { BUTTON, TRIGGER, STICK }
 
+    static final int SKIN_XBOX = 0, SKIN_PS = 1, SKIN_SWITCH = 2;
+    static final String[] SKIN_NAMES = {"Xbox", "PS", "Switch"};
+    private static final String[] SKIN_KEYS = {"xbox", "ps", "switch"};
+    private int skin = SKIN_XBOX;
+
     private static final class Control {
         final String id;
-        final String label;
+        String label;           // 随皮肤变（ABXY/△○✕□/L1 等）
         final Kind kind;
         final int bit;          // BUTTON 用；TRIGGER/STICK 为 0
         final boolean leftSide; // TRIGGER/STICK 区分左右
-        final float defX, defY; // 默认相对位置（占宽/高比例）
+        float defX, defY;       // 当前皮肤默认相对位置（占宽/高比例）
+        int accent;             // 当前皮肤按下/标识色
         float x, y;             // 当前相对位置
         boolean pressed;
         float value;            // TRIGGER 模拟量
@@ -118,6 +130,9 @@ final class GamepadOverlay extends View {
         add("rstick", "R", Kind.STICK, 0, false, 0.70f, 0.84f);
         add("l3", "L3", Kind.BUTTON, BTN_L3, true, 0.265f, 0.92f);
         add("r3", "R3", Kind.BUTTON, BTN_R3, false, 0.805f, 0.92f);
+        skin = prefs.getInt("skin", SKIN_XBOX);
+        if (skin < SKIN_XBOX || skin > SKIN_SWITCH) skin = SKIN_XBOX;
+        applySkinDefaults();
         loadLayout();
         setVisibility(GONE);
     }
@@ -165,18 +180,138 @@ final class GamepadOverlay extends View {
         invalidate();
     }
 
+    int skin() {
+        return skin;
+    }
+
+    String skinName() {
+        return SKIN_NAMES[skin];
+    }
+
+    /** 切皮肤：保存选择，换命名/配色/默认布局，载入该皮肤自己保存的拖拽位置。 */
+    void setSkin(int newSkin) {
+        if (newSkin < SKIN_XBOX || newSkin > SKIN_SWITCH || newSkin == skin) return;
+        saveLayout(); // 先存当前皮肤布局
+        skin = newSkin;
+        prefs.edit().putInt("skin", skin).apply();
+        applySkinDefaults();
+        loadLayout();
+        resetState();
+        invalidate();
+    }
+
+    private Control byId(String id) {
+        for (Control c : controls) if (c.id.equals(id)) return c;
+        return null;
+    }
+
+    private void setCtl(String id, String label, float x, float y, int accent) {
+        Control c = byId(id);
+        if (c == null) return;
+        c.label = label;
+        c.defX = x;
+        c.defY = y;
+        c.accent = accent;
+    }
+
+    /** 三套皮肤的命名/配色/默认布局。坐标为相对比例。 */
+    private void applySkinDefaults() {
+        int green = Color.rgb(46, 204, 113);
+        switch (skin) {
+            case SKIN_PS: {
+                int blue = Color.rgb(52, 120, 246);
+                setCtl("lt", "L2", 0.065f, 0.16f, blue);
+                setCtl("rt", "R2", 0.935f, 0.16f, blue);
+                setCtl("lb", "L1", 0.065f, 0.34f, blue);
+                setCtl("rb", "R1", 0.935f, 0.34f, blue);
+                setCtl("select", "Share", 0.435f, 0.14f, blue);
+                setCtl("start", "Options", 0.565f, 0.14f, blue);
+                setCtl("home", "PS", 0.50f, 0.14f, blue);
+                setCtl("dpad_up", "↑", 0.13f, 0.40f, blue);
+                setCtl("dpad_down", "↓", 0.13f, 0.64f, blue);
+                setCtl("dpad_left", "←", 0.075f, 0.52f, blue);
+                setCtl("dpad_right", "→", 0.185f, 0.52f, blue);
+                // △上 ○右 ✕下 □左（位掩码按位置对应 Y/B/A/X）
+                setCtl("y", "△", 0.88f, 0.42f, Color.rgb(64, 199, 120));
+                setCtl("b", "○", 0.935f, 0.55f, Color.rgb(235, 80, 90));
+                setCtl("a", "✕", 0.88f, 0.68f, Color.rgb(90, 140, 250));
+                setCtl("x", "□", 0.825f, 0.55f, Color.rgb(240, 140, 190));
+                // PS 对称双摇杆
+                setCtl("lstick", "L", 0.34f, 0.84f, blue);
+                setCtl("rstick", "R", 0.66f, 0.84f, blue);
+                setCtl("l3", "L3", 0.34f, 0.96f, blue);
+                setCtl("r3", "R3", 0.66f, 0.96f, blue);
+                break;
+            }
+            case SKIN_SWITCH: {
+                int cyan = Color.rgb(0, 195, 227);
+                int red = Color.rgb(255, 70, 60);
+                setCtl("lt", "ZL", 0.065f, 0.16f, cyan);
+                setCtl("rt", "ZR", 0.935f, 0.16f, red);
+                setCtl("lb", "L", 0.065f, 0.34f, cyan);
+                setCtl("rb", "R", 0.935f, 0.34f, red);
+                setCtl("select", "−", 0.435f, 0.14f, cyan);
+                setCtl("start", "+", 0.565f, 0.14f, red);
+                setCtl("home", "Home", 0.50f, 0.14f, red);
+                setCtl("dpad_up", "↑", 0.13f, 0.66f, cyan);
+                setCtl("dpad_down", "↓", 0.13f, 0.90f, cyan);
+                setCtl("dpad_left", "←", 0.075f, 0.78f, cyan);
+                setCtl("dpad_right", "→", 0.185f, 0.78f, cyan);
+                // Switch ABXY 位置互换：A右 B下 X上 Y左（字母发自己的位）
+                setCtl("x", "X", 0.88f, 0.42f, red);
+                setCtl("a", "A", 0.935f, 0.55f, red);
+                setCtl("b", "B", 0.88f, 0.68f, red);
+                setCtl("y", "Y", 0.825f, 0.55f, red);
+                // Switch 非对称：左摇杆在上、右摇杆在下
+                setCtl("lstick", "L", 0.13f, 0.44f, cyan);
+                setCtl("rstick", "R", 0.80f, 0.84f, red);
+                setCtl("l3", "L3", 0.24f, 0.30f, cyan);
+                setCtl("r3", "R3", 0.91f, 0.92f, red);
+                break;
+            }
+            default: { // Xbox
+                setCtl("lt", "LT", 0.065f, 0.16f, green);
+                setCtl("rt", "RT", 0.935f, 0.16f, green);
+                setCtl("lb", "LB", 0.065f, 0.34f, green);
+                setCtl("rb", "RB", 0.935f, 0.34f, green);
+                setCtl("select", "View", 0.435f, 0.14f, green);
+                setCtl("start", "Menu", 0.565f, 0.14f, green);
+                setCtl("home", "Xbox", 0.50f, 0.14f, green);
+                setCtl("dpad_up", "↑", 0.13f, 0.40f, green);
+                setCtl("dpad_down", "↓", 0.13f, 0.64f, green);
+                setCtl("dpad_left", "←", 0.075f, 0.52f, green);
+                setCtl("dpad_right", "→", 0.185f, 0.52f, green);
+                setCtl("y", "Y", 0.88f, 0.42f, Color.rgb(245, 200, 40));
+                setCtl("b", "B", 0.935f, 0.55f, Color.rgb(235, 70, 70));
+                setCtl("a", "A", 0.88f, 0.68f, green);
+                setCtl("x", "X", 0.825f, 0.55f, Color.rgb(60, 130, 250));
+                setCtl("lstick", "L", 0.16f, 0.84f, green);
+                setCtl("rstick", "R", 0.70f, 0.84f, green);
+                setCtl("l3", "L3", 0.265f, 0.92f, green);
+                setCtl("r3", "R3", 0.805f, 0.92f, green);
+                break;
+            }
+        }
+    }
+
+    private String layoutKey(String axis, Control c) {
+        // Xbox 沿用旧键（已有拖拽布局不丢），PS/Switch 各自一套
+        return skin == SKIN_XBOX ? axis + "_" + c.id
+                : axis + "_" + SKIN_KEYS[skin] + "_" + c.id;
+    }
+
     private void loadLayout() {
         for (Control c : controls) {
-            c.x = prefs.getFloat("x_" + c.id, c.defX);
-            c.y = prefs.getFloat("y_" + c.id, c.defY);
+            c.x = prefs.getFloat(layoutKey("x", c), c.defX);
+            c.y = prefs.getFloat(layoutKey("y", c), c.defY);
         }
     }
 
     private void saveLayout() {
         SharedPreferences.Editor e = prefs.edit();
         for (Control c : controls) {
-            e.putFloat("x_" + c.id, c.x);
-            e.putFloat("y_" + c.id, c.y);
+            e.putFloat(layoutKey("x", c), c.x);
+            e.putFloat(layoutKey("y", c), c.y);
         }
         e.apply();
     }
@@ -425,7 +560,7 @@ final class GamepadOverlay extends View {
             paint.setColor(Color.WHITE);
             paint.setTextSize(h * 0.032f);
             paint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText("拖动按键改位置，松手自动保存", w / 2f, h * 0.065f, paint);
+            canvas.drawText(skinName() + " 皮肤 · 拖动按键改位置，松手自动保存", w / 2f, h * 0.065f, paint);
         }
 
         for (Control c : controls) {
@@ -443,7 +578,7 @@ final class GamepadOverlay extends View {
                     float ky = y + c.knobY * r * 0.62f;
                     paint.setStyle(Paint.Style.FILL);
                     paint.setColor(c.pressed
-                            ? Color.argb(210, 46, 204, 113)
+                            ? withAlpha(c.accent, 220)
                             : Color.argb(150, 230, 235, 240));
                     canvas.drawCircle(kx, ky, r * 0.42f, paint);
                     drawLabel(canvas, c.label, kx, ky, r * 0.42f);
@@ -456,7 +591,7 @@ final class GamepadOverlay extends View {
                     canvas.drawRoundRect(x - r * 0.85f, y - r, x + r * 0.85f, y + r,
                             r * 0.5f, r * 0.5f, paint);
                     if (c.value > 0f) {
-                        paint.setColor(Color.argb(200, 46, 204, 113));
+                        paint.setColor(withAlpha(c.accent, 210));
                         float top = y + r - 2f * r * c.value;
                         canvas.drawRoundRect(x - r * 0.85f, top, x + r * 0.85f, y + r,
                                 r * 0.5f, r * 0.5f, paint);
@@ -472,16 +607,26 @@ final class GamepadOverlay extends View {
                 default: {
                     paint.setStyle(Paint.Style.FILL);
                     paint.setColor(c.pressed
-                            ? Color.argb(215, 46, 204, 113)
+                            ? withAlpha(c.accent, 225)
                             : Color.argb(95, 30, 36, 44));
                     canvas.drawCircle(x, y, r, paint);
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(editMode ? 3f : 2f);
                     paint.setColor(editMode
                             ? Color.argb(230, 255, 200, 60)
-                            : Color.argb(170, 255, 255, 255));
+                            : withAlpha(c.accent, 190));
                     canvas.drawCircle(x, y, r, paint);
-                    drawLabel(canvas, c.label, x, y, r);
+                    if (!c.pressed && isFaceButton(c)) {
+                        paint.setStyle(Paint.Style.FILL);
+                        paint.setColor(withAlpha(c.accent, 255));
+                        paint.setTextAlign(Paint.Align.CENTER);
+                        paint.setTextSize(r * 0.72f);
+                        Paint.FontMetrics fm2 = paint.getFontMetrics();
+                        canvas.drawText(c.label, x,
+                                y - (fm2.ascent + fm2.descent) / 2f, paint);
+                    } else {
+                        drawLabel(canvas, c.label, x, y, r);
+                    }
                     break;
                 }
             }
@@ -499,6 +644,16 @@ final class GamepadOverlay extends View {
         paint.setTextAlign(Paint.Align.CENTER);
         Paint.FontMetrics fm = paint.getFontMetrics();
         canvas.drawText(text, cx, cy - (fm.ascent + fm.descent) / 2f, paint);
+    }
+
+    private static boolean isFaceButton(Control c) {
+        return c.id.equals("a") || c.id.equals("b")
+                || c.id.equals("x") || c.id.equals("y");
+    }
+
+    private static int withAlpha(int color, int alpha) {
+        return Color.argb(alpha, Color.red(color), Color.green(color),
+                Color.blue(color));
     }
 
     private void drawLabel(Canvas canvas, String label, float x, float y, float r) {
