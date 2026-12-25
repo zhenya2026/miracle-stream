@@ -12,7 +12,7 @@ import java.net.SocketTimeoutException;
  * 退出时停全部线程/socket 并调 cancel。
  *
  * 星核模式限制：音频只 ping 保活 + 计数排空、不解码声音（setMuted 仅记录）；
- * 虚拟手柄不发送（gamepadState 首次调用打日志说明）。键鼠/文字输入经
+ * 虚拟手柄经 CONTROLLER_MULTI(0x0C) 发送。键鼠/文字输入经
  * ControlChannel 输入消息注入。
  */
 final class GsStreamSession implements StreamControl {
@@ -306,14 +306,36 @@ final class GsStreamSession implements StreamControl {
         }
     }
 
-    /** 星核模式不发虚拟手柄：首次调用打日志说明，后续静默。 */
+    /** 虚拟手柄：CONTROLLER_MULTI(0x0C) 旧版兼容格式（社区公开协议笔记）。
+     *  body=LE16 0x1A|LE16 控制器号0|LE16 activeMask1|LE16 0x14|LE16 按键位|
+     *  u8 LT|u8 RT|LE16 左摇杆X/Y|LE16 右摇杆X/Y|LE32 0x9C|LE16 0x55。
+     *  按键位为 XInput 标准位（与 GamepadOverlay 一致），摇杆上推为正。 */
     @Override
     public void gamepadState(int buttons, float lx, float ly, float rx, float ry,
                              float lt, float rt) {
+        byte[] b = new byte[26];
+        Crypto.putLe16(b, 0, 0x1A);
+        Crypto.putLe16(b, 2, 0);
+        Crypto.putLe16(b, 4, 1);
+        Crypto.putLe16(b, 6, 0x14);
+        Crypto.putLe16(b, 8, buttons & 0xFFFF);
+        b[10] = (byte) Math.round(clamp01(lt) * 255);
+        b[11] = (byte) Math.round(clamp01(rt) * 255);
+        Crypto.putLe16(b, 12, axis(lx));
+        Crypto.putLe16(b, 14, axis(ly));
+        Crypto.putLe16(b, 16, axis(rx));
+        Crypto.putLe16(b, 18, axis(ry));
+        Crypto.putLe32(b, 20, 0x9C);
+        Crypto.putLe16(b, 24, 0x55);
+        sendInput(0x0C, b);
         if (!gamepadWarned) {
             gamepadWarned = true;
-            logger.log("星核模式虚拟手柄不可用，已忽略手柄状态发送");
+            logger.log("虚拟手柄状态已发送（星核模式 CONTROLLER_MULTI）");
         }
+    }
+    private static float clamp01(float v) { return Math.max(0f, Math.min(1f, v)); }
+    private static int axis(float v) {
+        return clamp16(Math.round(Math.max(-1f, Math.min(1f, v)) * 32767));
     }
 
     /** 星核模式暂不解码声音：仅记录静音状态。 */

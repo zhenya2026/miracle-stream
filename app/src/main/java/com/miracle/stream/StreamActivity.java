@@ -65,7 +65,7 @@ import java.util.Locale;
 /**
  * 串流页：全屏横屏 SurfaceView + MediaCodec H.264 硬解低延迟。双模式共用本页：
  * 自研（StreamSession）与星核（GsStreamSession）都走 {@link StreamControl} 接口，
- * EXTRA_MODE="gs" 为星核。星核模式下手柄/编辑键位、麦克风、文件传输、剪贴板、
+ * EXTRA_MODE="gs" 为星核。星核模式下麦克风、文件传输、剪贴板、
  * 配对口令、远程关机/重启、声音不可用（菜单按钮带 ✕，点了弹说明不执行假动作）。
  * 分辨率读 stream/width,height（intent extra 优先，默认 2340x1080）完整等比显示不裁切不变形；
  * 右侧竖排快捷栏（操作/键盘/显示桌面/所有窗口/收起）+ 五页签操作面板（操作/显示/外设/安全/更多），
@@ -239,8 +239,6 @@ public class StreamActivity extends Activity {
         if (mouseSpeedIdx < 0 || mouseSpeedIdx > 2) mouseSpeedIdx = 1;
         inputMode = prefs.getInt("inputMode", MODE_MOUSE);
         if (inputMode < MODE_MOUSE || inputMode > MODE_GAMEPAD) inputMode = MODE_MOUSE;
-        // 星核不支持虚拟手柄：存的是手柄模式也强制切回鼠标（不覆盖存档，回自研仍是手柄）
-        if (gsMode && inputMode == MODE_GAMEPAD) inputMode = MODE_MOUSE;
         muted = prefs.getBoolean("muted", false);
         clipboardAuto = getSharedPreferences("helper", MODE_PRIVATE)
                 .getBoolean("clipboardAuto", false);
@@ -386,11 +384,15 @@ public class StreamActivity extends Activity {
         opPage.addView(menuGroupLabel("操作方式"));
         LinearLayout opRow1 = menuRow();
         modeButtons[MODE_GAMEPAD] = overlayButton("", v -> {
-            if (gsUnsupported("手柄")) return;
             // 按键映射开关：开=虚拟手柄模式，关=回鼠标指针
-            setInputMode(inputMode == MODE_GAMEPAD ? MODE_MOUSE : MODE_GAMEPAD);
+            boolean toGamepad = inputMode != MODE_GAMEPAD;
+            setInputMode(toGamepad ? MODE_GAMEPAD : MODE_MOUSE);
             refreshMenuLabels();
-            pokeMenu();
+            if (toGamepad) {
+                setMenuVisible(false); // 立即露出虚拟按键层
+                Toast.makeText(this, "虚拟手柄已开启（已锁定，点击按键外不切换；点 ☰ 打开手柄设置）",
+                        Toast.LENGTH_SHORT).show();
+            } else pokeMenu();
         });
         modeButtons[MODE_TOUCH] = overlayButton("👆 屏幕触控", v -> {
             setInputMode(MODE_TOUCH); refreshMenuLabels(); pokeMenu();
@@ -545,17 +547,14 @@ public class StreamActivity extends Activity {
         LinearLayout devPage = tabPages[2];
         devPage.addView(menuGroupLabel("手柄"));
         LinearLayout devRow1 = menuRow();
-        devRow1.addView(overlayButton(gsMode ? "手柄按键✕" : "手柄按键", v -> {
-            if (gsUnsupported("编辑键位")) return;
+        devRow1.addView(overlayButton("编辑键位", v -> {
             setInputMode(MODE_GAMEPAD);
             gamepadOverlay.setEditMode(true);
             chromeSuppressed = true; // 别挡编辑模式右上「完成」
             setMenuVisible(false);
             Toast.makeText(this, "拖动按键调整位置，点击右上角「完成」保存", Toast.LENGTH_LONG).show();
         }));
-        skinButton = overlayButton(gsMode ? "手柄样式✕"
-                : "手柄样式：" + gamepadOverlay.skinName(), v -> {
-            if (gsUnsupported("手柄样式")) return;
+        skinButton = overlayButton("手柄样式：" + gamepadOverlay.skinName(), v -> {
             int next = (gamepadOverlay.skin() + 1) % GamepadOverlay.SKIN_NAMES.length;
             gamepadOverlay.setSkin(next);
             skinButton.setText("手柄样式：" + gamepadOverlay.skinName());
@@ -570,8 +569,7 @@ public class StreamActivity extends Activity {
             pokeMenu();
         });
         devRow1.addView(skinButton);
-        devRow1.addView(overlayButton(gsMode ? "手柄外观✕" : "手柄外观", v -> {
-            if (gsUnsupported("手柄外观")) return;
+        devRow1.addView(overlayButton("手柄外观", v -> {
             setMenuVisible(false);
             showGamepadAppearanceDialog();
         }));
@@ -579,7 +577,6 @@ public class StreamActivity extends Activity {
         devPage.addView(devRow1);
         LinearLayout devRow2 = menuRow();
         deadzoneButton = overlayButton("", v -> {
-            if (gsUnsupported("手柄死区")) return;
             float[] choices = {0f, 0.06f, 0.12f, 0.20f};
             float cur = gamepadOverlay.deadzoneValue();
             int nextIdx = 0;
@@ -595,7 +592,6 @@ public class StreamActivity extends Activity {
         });
         devRow2.addView(deadzoneButton);
         vibrateButton = overlayButton("", v -> {
-            if (gsUnsupported("手柄震动")) return;
             boolean on = !gamepadOverlay.vibrateEnabled();
             getSharedPreferences("gamepad", MODE_PRIVATE).edit()
                     .putBoolean("vibrate", on).apply();
@@ -605,7 +601,6 @@ public class StreamActivity extends Activity {
         });
         devRow2.addView(vibrateButton);
         swapABButton = overlayButton("", v -> {
-            if (gsUnsupported("A/B互换")) return;
             boolean on = !gamepadOverlay.swapABEnabled();
             getSharedPreferences("gamepad", MODE_PRIVATE).edit()
                     .putBoolean("swapAB", on).apply();
@@ -616,6 +611,15 @@ public class StreamActivity extends Activity {
         devRow2.addView(swapABButton);
         equalizeRow(devRow2);
         devPage.addView(devRow2);
+        LinearLayout devRowLock = menuRow();
+        devRowLock.addView(overlayButton("开启虚拟手柄", v -> {
+            setInputMode(MODE_GAMEPAD); refreshMenuLabels(); setMenuVisible(false);
+        }));
+        devRowLock.addView(overlayButton("手柄锁定：已开启", v ->
+            Toast.makeText(this, "手柄模式已锁定：点击按键外区域不会切换至键鼠模式；切回鼠标请在操作页选择鼠标指针",
+                    Toast.LENGTH_LONG).show()));
+        equalizeRow(devRowLock);
+        devPage.addView(devRowLock);
         devPage.addView(menuGroupLabel("键盘 / 鼠标 / 声音"));
         LinearLayout devRow3 = menuRow();
         devRow3.addView(overlayButton("⌨ 键盘", v -> {
@@ -1594,16 +1598,12 @@ public class StreamActivity extends Activity {
     }
 
     private void setInputMode(int mode) {
-        if (gsMode && mode == MODE_GAMEPAD) mode = MODE_MOUSE; // 星核无虚拟手柄，兜底
         if (gamepadOverlay != null && inputMode == MODE_GAMEPAD && mode != MODE_GAMEPAD) {
             gamepadOverlay.setEditMode(false);
             gamepadOverlay.resetState(); // 先发中立帧再切走，防主机端粘键
         }
         inputMode = mode;
-        // 星核模式不写存档：强制鼠标/临时切换不覆盖自研模式的手柄偏好
-        if (!gsMode) {
-            getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("inputMode", mode).apply();
-        }
+        getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("inputMode", mode).apply();
         if (gamepadOverlay != null) {
             gamepadOverlay.setVisibility(mode == MODE_GAMEPAD ? View.VISIBLE : View.GONE);
         }
@@ -1650,7 +1650,7 @@ public class StreamActivity extends Activity {
         }
         if (modeButtons[MODE_GAMEPAD] != null) {
             modeButtons[MODE_GAMEPAD].setText(
-                    (inputMode == MODE_GAMEPAD ? "🎮 按键映射:开" : "🎮 按键映射:关") + mark);
+                    inputMode == MODE_GAMEPAD ? "🎮 虚拟手柄:开" : "🎮 虚拟手柄");
         }
         if (viewOnlyButton != null) {
             viewOnlyButton.setText(viewOnly ? "👀 退出观看模式" : "👀 观看模式:关");
