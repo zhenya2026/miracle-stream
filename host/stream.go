@@ -266,7 +266,7 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 	p.normalize()
 	ffmpeg := findFFmpeg(s.h.cfg)
 	if ffmpeg == "" {
-		return nil, fmt.Errorf("电脑没找到 ffmpeg，无法推流：请把 ffmpeg.exe 放到主机程序同目录（见 README）")
+		return nil, fmt.Errorf("未检测到 ffmpeg，无法开始串流：请将 ffmpeg.exe 置于主机程序所在目录（见 README）")
 	}
 	enc, err := s.probeEncoder(ffmpeg)
 	if err != nil {
@@ -275,7 +275,7 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
-		return nil, fmt.Errorf("已在推流中，先停止再重新开始")
+		return nil, fmt.Errorf("串流已在进行中，请先停止后再重新开始")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.running = true
@@ -315,7 +315,7 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 		"bitrate_kbps": p.BitrateKbps, "encoder": enc, "capture": capture,
 		"audio": map[string]any{"sample_rate": 48000, "channels": 2,
 			"frame_ms": p.AudioFrameMs, "device": audioNote},
-		"message": "推流已开始，编码器 " + enc,
+		"message": "串流已开始，编码器：" + enc,
 	}, nil
 }
 
@@ -400,8 +400,8 @@ func (s *StreamManager) startAudio(ctx context.Context, ffmpeg, capture string, 
 	} else {
 		dev := detectAudioDevice(ffmpeg, s.h.cfg)
 		if dev == "" {
-			log.Printf("未找到系统声音回环设备，视频-only（装 virtual-audio-capturer 或 VB-CABLE 后可有声，见 README）")
-			return "无回环设备，视频-only"
+			log.Printf("未检测到系统音频回环设备，将仅传输视频（安装 virtual-audio-capturer 或 VB-CABLE 后可启用音频，见 README）")
+			return "无音频回环设备，仅视频"
 		}
 		input = []string{"-f", "dshow", "-i", "audio=" + dev}
 		note = dev

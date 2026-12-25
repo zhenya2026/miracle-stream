@@ -238,8 +238,8 @@ func main() {
 	cfgFlag := flag.String("config", "", "配置文件路径（默认 exe 同目录 miracle-host.json）")
 	encoderFlag := flag.String("encoder", "", "编码器 auto|h264_nvenc|h264_amf|h264_qsv|libx264")
 	captureFlag := flag.String("capture", "", "捕获 auto|ddagrab|gdigrab|testsrc")
-	shareFlag := flag.String("share-dir", "", "文件互传目录")
-	dryPower := flag.Bool("dry-run-power", false, "关机/重启只演练不真执行")
+	shareFlag := flag.String("share-dir", "", "文件传输目录")
+	dryPower := flag.Bool("dry-run-power", false, "电源操作仅模拟执行，不实际关机或重启")
 	flag.Parse()
 
 	cfgPath := *cfgFlag
@@ -302,20 +302,20 @@ func main() {
 	pin, expiry := h.currentPIN()
 	ffmpeg := findFFmpeg(cfg)
 	fmt.Println("==============================================")
-	fmt.Println(" 奇迹串流 · 电脑主机已启动（双击运行，关窗口即停）")
+	fmt.Println(" 奇迹串流 · 主机程序已启动（关闭窗口即停止运行）")
 	fmt.Printf(" 本机 IP：%s\n", strings.Join(localIPv4s(), " / "))
-	fmt.Printf(" 配对码：%s（%s 前有效，手机端输入这个或下面口令）\n", pin, expiry.Format("15:04"))
-	fmt.Printf(" 持久口令：%s\n", cfg.Token)
+	fmt.Printf(" 配对码：%s（有效期至 %s，请在手机端输入）\n", pin, expiry.Format("15:04"))
+	fmt.Printf(" 持久访问令牌：%s\n", cfg.Token)
 	fmt.Printf(" 控制 TCP %d / 视频 UDP %d / 音频 UDP %d / 发现 UDP %d\n",
 		cfg.ControlPort, cfg.VideoPort, cfg.AudioPort, cfg.DiscoveryPort)
-	fmt.Printf(" 网页界面：http://127.0.0.1:%d/（仅本机）\n", cfg.WebPort)
-	fmt.Printf(" 文件互传目录：%s\n", cfg.ShareDir)
+	fmt.Printf(" Web 管理界面：http://127.0.0.1:%d/（仅限本机访问）\n", cfg.WebPort)
+	fmt.Printf(" 文件传输目录：%s\n", cfg.ShareDir)
 	if ffmpeg == "" {
-		fmt.Println(" 警告：没找到 ffmpeg，推流不可用（文件/剪贴板/关机不受影响）。")
-		fmt.Println(" 请把 ffmpeg.exe 放到本程序同目录，或装入 PATH，见 README.md")
+		fmt.Println(" 警告：未检测到 ffmpeg，串流功能不可用（文件传输、剪贴板与电源管理不受影响）。")
+		fmt.Println(" 请将 ffmpeg.exe 置于本程序所在目录，或将其加入系统 PATH，详见 README.md")
 	} else {
 		fmt.Printf(" ffmpeg：%s\n", ffmpeg)
-		fmt.Printf(" 编码器策略：%s（NVENC/AMF/QSV 自动探测，x264 兜底）\n", cfg.Encoder)
+		fmt.Printf(" 编码器策略：%s（自动探测 NVENC/AMF/QSV，libx264 作为后备）\n", cfg.Encoder)
 	}
 	fmt.Printf(" 系统：%s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Println("==============================================")

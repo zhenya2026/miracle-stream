@@ -12,7 +12,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * 奇迹串流自研协议 v1（手机端与电脑端共同约定，电脑端照此实现即可）。
+ * 奇迹串流自研协议 v1（手机端与计算机端共同约定，计算机端照此实现即可）。
  *
  * <h3>通道总览</h3>
  * <ul>
@@ -93,11 +93,11 @@ final class Protocol {
 
     static final int VERSION = 1;
 
-    /** TCP 控制端口，与电脑小助手共用（同一电脑端程序监听）。 */
+    /** TCP 控制端口，与电脑小助手共用（同一计算机端程序监听）。 */
     static final int TCP_CONTROL_PORT = 47990;
-    /** 电脑端 UDP 视频端口（手机向此端口发 ping，电脑向 ping 源回送视频）。 */
+    /** 计算机端 UDP 视频端口（手机向此端口发 ping，电脑向 ping 源回送视频）。 */
     static final int UDP_VIDEO_PORT = 47991;
-    /** 电脑端 UDP 音频端口（同上）。 */
+    /** 计算机端 UDP 音频端口（同上）。 */
     static final int UDP_AUDIO_PORT = 47992;
     /** 手机端 UDP 本地首选端口（被占则随机，电脑以 ping 源为准，不依赖此值）。 */
     static final int CLIENT_UDP_VIDEO_PORT = 47993;
@@ -156,7 +156,7 @@ final class Protocol {
     static final String MSG_MIC_READY = "mic_ready";
     static final String MSG_MIC_STOPPED = "mic_stopped";
 
-    // ---- 手柄 buttons 位定义（与 XInput 习惯一致，电脑端直接映射虚拟手柄） ----
+    // ---- 手柄 buttons 位定义（与 XInput 习惯一致，计算机端直接映射虚拟手柄） ----
     static final int BTN_DPAD_UP = 0x0001;
     static final int BTN_DPAD_DOWN = 0x0002;
     static final int BTN_DPAD_LEFT = 0x0004;

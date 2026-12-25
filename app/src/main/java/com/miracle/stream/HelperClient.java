@@ -24,8 +24,8 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * 电脑主机小助手功能客户端（文件互传 / 剪贴板 / 手机麦克风 / 远程关机 / 防窥息屏），
- * 与串流共用同一电脑端程序、同一 TCP 端口 47990、同一口令 HMAC 鉴权，
+ * 电脑主机小助手功能客户端（文件传输 / 剪贴板 / 手机麦克风 / 远程关机 / 隐私息屏），
+ * 与串流共用同一计算机端程序、同一 TCP 端口 47990、同一口令 HMAC 鉴权，
  * 协议见 host/PROTOCOL.md 与 Protocol.java。
  *
  * <p>路由：候选地址里局域网地址（私网 IP/.local）优先直连（同一 WiFi 高速），
@@ -54,7 +54,7 @@ final class HelperClient {
         /** 无参适配接口（ping/sendFile(String,byte[])/power 等）的结果。 */
         default void onResult(String action, boolean ok, String message) { }
 
-        /** listFiles() 无参适配接口的结果：电脑端文件名列表。 */
+        /** listFiles() 无参适配接口的结果：计算机端文件名列表。 */
         default void onFileList(List<String> files) { }
 
         /** getClipboard() 无参适配接口的结果。 */
@@ -159,7 +159,7 @@ final class HelperClient {
     // ---------------- 对外接口 ----------------
 
     void ping(SimpleCallback cb) {
-        run("测活", cb, conn -> {
+        run("连通性检测", cb, conn -> {
             conn.sendJson("{\"type\":\"ping\"}");
             String resp = conn.readJsonChecked();
             return strField(resp, "message", "电脑主机在线");
@@ -173,14 +173,14 @@ final class HelperClient {
     void sendFile(File file, ProgressCallback progress, SimpleCallback cb) {
         run("发送文件", cb, conn -> {
             if (file == null || !file.isFile()) {
-                throw new IOException("要发送的文件不存在");
+                throw new IOException("待发送文件不存在");
             }
             long size = file.length();
             conn.sendJson("{\"type\":\"upload\",\"name\":" + jsonString(file.getName())
                     + ",\"size\":" + size + "}");
             String ready = conn.readJsonChecked();
             if (!"ready".equals(strField(ready, "type", ""))) {
-                throw new IOException("电脑未就绪：" + ready);
+                throw new IOException("计算机尚未就绪：" + ready);
             }
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             long sent = 0;
@@ -204,7 +204,7 @@ final class HelperClient {
             if (!remoteSha.isEmpty() && !remoteSha.equals(hex(sha.digest()))) {
                 throw new IOException("文件校验不一致，传输可能损坏，请重试");
             }
-            return strField(done, "message", "已发送到电脑：" + file.getName());
+            return strField(done, "message", "已发送至计算机：" + file.getName());
         });
     }
 
@@ -214,12 +214,12 @@ final class HelperClient {
         final String name = fileName == null || fileName.trim().isEmpty()
                 ? "miracle-file" : new File(fileName).getName();
         run("发送文件", cb, conn -> {
-            if (size < 0) throw new IOException("不知道文件大小，无法发送");
+            if (size < 0) throw new IOException("无法获取文件大小，无法发送");
             conn.sendJson("{\"type\":\"upload\",\"name\":" + jsonString(name)
                     + ",\"size\":" + size + "}");
             String ready = conn.readJsonChecked();
             if (!"ready".equals(strField(ready, "type", ""))) {
-                throw new IOException("电脑未就绪：" + ready);
+                throw new IOException("计算机尚未就绪：" + ready);
             }
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             long sent = 0;
@@ -245,7 +245,7 @@ final class HelperClient {
             if (!remoteSha.isEmpty() && !remoteSha.equals(hex(sha.digest()))) {
                 throw new IOException("文件校验不一致，传输可能损坏，请重试");
             }
-            return strField(done, "message", "已发送到电脑：" + name);
+            return strField(done, "message", "已发送至计算机：" + name);
         });
     }
 
@@ -264,7 +264,7 @@ final class HelperClient {
                 conn.sendJson("{\"type\":\"list_files\"}");
                 String resp = conn.readJsonChecked();
                 List<FileInfo> files = parseFileList(resp);
-                callback.onStatus("电脑共享目录共 " + files.size() + " 个文件");
+                callback.onStatus("计算机共享目录共 " + files.size() + " 个文件");
                 if (cb != null) cb.onSuccess(files);
             } catch (Exception e) {
                 fail("列文件", e, cb == null ? null : cb::onError);
@@ -282,10 +282,10 @@ final class HelperClient {
             conn.sendJson("{\"type\":\"download\",\"name\":" + jsonString(name) + "}");
             String head = conn.readJsonChecked();
             if (!"download_start".equals(strField(head, "type", ""))) {
-                throw new IOException("电脑未开始发送：" + head);
+                throw new IOException("计算机尚未开始发送：" + head);
             }
             long size = longField(head, "size", -1);
-            if (size < 0) throw new IOException("电脑返回的文件大小不合法");
+            if (size < 0) throw new IOException("计算机返回的文件大小无效");
             File parent = target.getAbsoluteFile().getParentFile();
             if (parent != null && !parent.exists() && !parent.mkdirs()) {
                 throw new IOException("无法创建下载目录");
@@ -320,7 +320,7 @@ final class HelperClient {
             if (!part.renameTo(target)) {
                 throw new IOException("保存下载文件失败");
             }
-            return "已下载到手机：" + target.getName();
+            return "已下载至手机：" + target.getName();
         });
     }
 
@@ -330,7 +330,7 @@ final class HelperClient {
                 conn.sendJson("{\"type\":\"get_clipboard\"}");
                 String resp = conn.readJsonChecked();
                 String text = strField(resp, "text", "");
-                callback.onStatus("已读取电脑剪贴板（" + text.length() + " 字）");
+                callback.onStatus("已读取计算机剪贴板（" + text.length() + " 字）");
                 if (cb != null) cb.onSuccess(text);
             } catch (Exception e) {
                 fail("读剪贴板", e, cb == null ? null : cb::onError);
@@ -343,25 +343,25 @@ final class HelperClient {
             conn.sendJson("{\"type\":\"set_clipboard\",\"text\":"
                     + jsonString(text == null ? "" : text) + "}");
             String resp = conn.readJsonChecked();
-            return strField(resp, "message", "已写入电脑剪贴板");
+            return strField(resp, "message", "已写入计算机剪贴板");
         });
     }
 
     /**
-     * 防窥息屏：on=false 关电脑显示器（串流画面照常），on=true 恢复显示。
+     * 隐私息屏：on=false 关闭计算机显示器（串流画面照常），on=true 恢复显示。
      * 独立连接发送（run 内部新开连接），不堵串流输入。
-     * 电脑端非 Windows 会明确报错，不假装成功。
+     * 计算机端非 Windows 会明确报错，不假装成功。
      */
     void displayPower(boolean on, SimpleCallback cb) {
-        run("防窥息屏", cb, conn -> {
+        run("隐私息屏", cb, conn -> {
             conn.sendJson("{\"type\":\"display\",\"on\":" + on + "}");
             String resp = conn.readJsonChecked();
             return strField(resp, "message",
-                    on ? "电脑显示器已恢复" : "电脑显示器已息屏（防窥）");
+                    on ? "计算机显示器已恢复显示" : "计算机显示器已息屏（隐私保护）");
         });
     }
 
-    /** action: "shutdown" / "restart"，默认延迟 5 秒（电脑上可取消）。 */
+    /** action: "shutdown" / "restart"，默认延迟 5 秒（计算机上可取消）。 */
     void power(String action, SimpleCallback cb) {
         power(action, 5, cb);
     }
@@ -381,7 +381,7 @@ final class HelperClient {
 
     // ---------------- 手机麦克风上行 ----------------
     // micStart 建长连接；micSendPcm 由录音线程调用（16 位小端 PCM）；
-    // micStop 发结束帧并关闭。电脑端需虚拟声卡，缺失时 micStart 报错。
+    // micStop 发结束帧并关闭。计算机端需虚拟声卡，缺失时 micStart 报错。
 
     void micStart(int sampleRate, int channels, SimpleCallback cb) {
         executor.execute(() -> {
@@ -396,14 +396,14 @@ final class HelperClient {
                 String resp = conn.readJsonChecked();
                 if (!"mic_ready".equals(strField(resp, "type", ""))) {
                     conn.close();
-                    throw new IOException("电脑未接受麦克风：" + resp);
+                    throw new IOException("计算机未接受麦克风连接：" + resp);
                 }
                 synchronized (this) {
                     micSocket = conn.socket;
                     micOut = conn.out;
                     micActive = true;
                 }
-                String msg = strField(resp, "message", "手机麦克风已接通电脑");
+                String msg = strField(resp, "message", "手机麦克风已连接至计算机");
                 callback.onStatus(msg);
                 if (cb != null) cb.onSuccess(msg);
             } catch (Exception e) {
@@ -486,7 +486,7 @@ final class HelperClient {
     }
 
     void ping() {
-        ping(resultCallback("测活"));
+        ping(resultCallback("连通性检测"));
     }
 
     /** 发送内存中的文件内容到电脑共享目录（界面从相册/文件选择器读入后调用）。 */
@@ -499,7 +499,7 @@ final class HelperClient {
                     + ",\"size\":" + bytes.length + "}");
             String ready = conn.readJsonChecked();
             if (!"ready".equals(strField(ready, "type", ""))) {
-                throw new IOException("电脑未就绪：" + ready);
+                throw new IOException("计算机尚未就绪：" + ready);
             }
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             sha.update(bytes);
@@ -510,7 +510,7 @@ final class HelperClient {
             if (!remoteSha.isEmpty() && !remoteSha.equals(hex(sha.digest()))) {
                 throw new IOException("文件校验不一致，传输可能损坏，请重试");
             }
-            return strField(done, "message", "已发送到电脑：" + name);
+            return strField(done, "message", "已发送至计算机：" + name);
         });
     }
 
@@ -556,9 +556,9 @@ final class HelperClient {
         power(action, resultCallback("远程电源"));
     }
 
-    /** 防窥息屏（界面适配）：结果经 Callback.onResult("防窥息屏",...) 回界面。 */
+    /** 隐私息屏（界面适配）：结果经 Callback.onResult("隐私息屏",...) 回界面。 */
     void displayPower(boolean on) {
-        displayPower(on, resultCallback("防窥息屏"));
+        displayPower(on, resultCallback("隐私息屏"));
     }
 
     /** 单声道 16 位 PCM 上行（界面录音固定单声道）。 */
@@ -611,7 +611,7 @@ final class HelperClient {
      * 就自动切远程地址正常传输。VPN 把局域网劫走时也会自动落到远程。
      */
     private Conn connect() throws Exception {
-        if (candidates.isEmpty()) throw new IOException("没有电脑地址");
+        if (candidates.isEmpty()) throw new IOException("未配置计算机地址");
         List<String> ordered = orderedCandidates();
         Exception lastError = null;
         for (String candidate : ordered) {
@@ -620,12 +620,12 @@ final class HelperClient {
             } catch (Exception e) {
                 lastError = e;
                 if (ordered.size() > 1) {
-                    logger.log("路线 " + candidate + " 不通（" + friendly(e)
-                            + "），试下一条");
+                    logger.log("连接路线 " + candidate + " 不可用（" + friendly(e)
+                            + "），尝试下一条路线");
                 }
             }
         }
-        throw lastError != null ? lastError : new IOException("连接电脑失败");
+        throw lastError != null ? lastError : new IOException("连接计算机失败");
     }
 
     /** 局域网候选（私网 IP/.local/解析到私网）排前面，远程候选排后面。 */
@@ -686,7 +686,7 @@ final class HelperClient {
         try {
             String hello = conn.readJsonRaw();
             if (!"hello".equals(strField(hello, "type", ""))) {
-                throw new IOException("对方不是奇迹串流电脑端（没回 hello）");
+                throw new IOException("目标设备不是奇迹串流主机（未返回握手响应）");
             }
             String nonce = strField(hello, "nonce", "");
             conn.sendJson("{\"type\":\"auth\",\"hmac\":\""
@@ -694,7 +694,7 @@ final class HelperClient {
             String reply = conn.readJsonRaw();
             if (!"auth_ok".equals(strField(reply, "type", ""))) {
                 throw new IOException(strField(reply, "message",
-                        "配对口令鉴权失败，请核对电脑上显示的配对码/口令"));
+                        "配对口令鉴权失败，请核对计算机上显示的配对码/口令"));
             }
         } catch (Exception e) {
             conn.close();
@@ -702,7 +702,7 @@ final class HelperClient {
         }
         lastRouteLabel = lan ? "局域网直连" : "远程连接";
         lastRouteHost = candidate;
-        logger.log("已连通电脑 " + candidate + "（" + lastRouteLabel + "）");
+        logger.log("已连接至计算机 " + candidate + "（" + lastRouteLabel + "）");
         callback.onRoute(lastRouteLabel, candidate);
         return conn;
     }
@@ -769,11 +769,11 @@ final class HelperClient {
                 if (b == '\n') break;
                 line.write(b);
                 if (line.size() > MAX_LINE_BYTES) {
-                    throw new IOException("电脑返回消息过长");
+                    throw new IOException("计算机返回消息过长");
                 }
             }
             if (b < 0 && line.size() == 0) {
-                throw new IOException("电脑已断开连接");
+                throw new IOException("计算机已断开连接");
             }
             return new String(line.toByteArray(), StandardCharsets.UTF_8);
         }
@@ -782,7 +782,7 @@ final class HelperClient {
         String readJsonChecked() throws IOException {
             String json = readJsonRaw();
             if ("error".equals(strField(json, "type", ""))) {
-                throw new IOException(strField(json, "message", "电脑返回错误"));
+                throw new IOException(strField(json, "message", "计算机返回错误"));
             }
             return json;
         }

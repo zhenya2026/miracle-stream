@@ -182,7 +182,7 @@ final class GsProbe {
         byte[] expectedHash = sha256(concat(clientChallenge,
                 Certs.signatureBytes(newServerCert.getEncoded()), serverSecret));
         if (!Arrays.equals(expectedHash, serverHash)) {
-            throw new IllegalStateException("PIN 校验失败：电脑上输入的 PIN 与手机显示的不一致");
+            throw new IllegalStateException("PIN 校验失败：计算机上输入的 PIN 与手机显示的不一致");
         }
         logger.log("阶段3 PIN 校验通过");
 
@@ -198,7 +198,7 @@ final class GsProbe {
         }
         logger.log("阶段4 成功，主机已接受客户端证书");
 
-        // 阶段5：TLS pairchallenge，验证双向证书真的通了
+        // 阶段5：TLS pairchallenge，验证双向证书确实通过了
         serverCert = newServerCert;
         try {
             String body5 = httpGet("https://" + host + ":" + httpsPort + "/pair?" + baseParams()

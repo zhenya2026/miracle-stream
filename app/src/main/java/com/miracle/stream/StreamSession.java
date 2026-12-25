@@ -172,7 +172,7 @@ final class StreamSession implements StreamControl {
 
         JSONObject hello = reader.read();
         if (hello == null || !Protocol.MSG_HELLO.equals(hello.optString("type"))) {
-            throw new IllegalStateException("电脑没回 hello（对方不是奇迹串流电脑端？）"
+            throw new IllegalStateException("主机未返回握手响应（目标设备可能不是奇迹串流主机）"
                     + (hello == null ? "" : " 收到: " + hello));
         }
         String nonce = hello.optString("nonce", "");
@@ -470,7 +470,7 @@ final class StreamSession implements StreamControl {
         keyEvent(vkCode, false, modifiers);
     }
 
-    /** 文字整段发送（含中文 IME 上屏），电脑端用 Unicode 注入。 */
+    /** 文字整段发送（含中文 IME 上屏），计算机端用 Unicode 注入。 */
     @Override
     public void sendUtf8Text(String text) {
         if (text == null || text.isEmpty()) return;
@@ -488,7 +488,7 @@ final class StreamSession implements StreamControl {
     /**
      * 手柄状态：buttons 位定义见 Protocol.BTN_*；摇杆 -1..1（lx 右正、ly 上正，
      * 屏幕坐标需自行取反 ly），扳机 0..1。50Hz 限频合并，量化后状态不变不发，
-     * 1 秒保活重发一次防电脑端误判掉线/按键卡住。
+     * 1 秒保活重发一次防计算机端误判掉线/按键卡住。
      */
     @Override
     public void gamepadState(int buttons, float lx, float ly, float rx, float ry,
@@ -616,7 +616,7 @@ final class StreamSession implements StreamControl {
     /**
      * 干净退出：停节拍/收发、关 UDP、通知电脑 stop_stream 后关 TCP。幂等，
      * 可从 UI 线程调（关 socket 放后台线程，不阻塞 UI）。
-     * cancelSession 旧参数保留兼容：true 时发 stop_stream 结束电脑端会话。
+     * cancelSession 旧参数保留兼容：true 时发 stop_stream 结束计算机端会话。
      */
     @Override
     public void stop(boolean cancelSession) {

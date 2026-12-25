@@ -67,16 +67,16 @@ func (h *Host) webIndex(w http.ResponseWriter, r *http.Request) {
 	st := h.statusMap()
 	stream := st["stream"].(map[string]any)
 	running, _ := stream["running"].(bool)
-	streamText := "未推流"
+	streamText := "未在串流"
 	if running {
-		streamText = fmt.Sprintf("推流中 %v×%v@%v %vKbps 编码器 %v 捕获 %v 音频 %v 已发 %v 帧",
+		streamText = fmt.Sprintf("串流中：%v×%v @ %v fps，%v Kbps，编码器 %v，捕获 %v，音频 %v，已发送 %v 帧",
 			stream["width"], stream["height"], stream["fps"],
 			stream["bitrate_kbps"], stream["encoder"], stream["capture"],
 			stream["audio"], stream["frames"])
 	}
-	ffmpegText := "已找到"
+	ffmpegText := "已检测到"
 	if st["ffmpeg_found"] == false {
-		ffmpegText = "未找到（推流不可用，把 ffmpeg.exe 放本程序同目录）"
+		ffmpegText = "未检测到（串流不可用，请将 ffmpeg.exe 置于本程序所在目录）"
 	}
 	encText := fmt.Sprint(st["encoder_actual"])
 	if encText == "" {
@@ -84,24 +84,24 @@ func (h *Host) webIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, `<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
-<meta http-equiv="refresh" content="3"><title>奇迹串流电脑主机</title>
+<meta http-equiv="refresh" content="3"><title>奇迹串流主机程序</title>
 <style>body{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;line-height:1.7}
 .pin{font-size:44px;font-weight:700;letter-spacing:8px}
 .card{border:1px solid #ccc;border-radius:12px;padding:16px 20px;margin:14px 0}
 button{padding:8px 16px;font-size:15px}</style></head><body>
-<h1>奇迹串流 · 电脑主机</h1>
-<div class="card"><div>手机端填本机 IP：<b>%s</b></div>
-<div>配对码（%s 前有效）：</div><div class="pin">%s</div>
-<div>或用持久口令：<code>%s</code></div>
-<form method="post" action="/api/pin/regen"><button>换一个配对码</button></form></div>
+<h1>奇迹串流 · 主机程序</h1>
+<div class="card"><div>本机 IP 地址：<b>%s</b></div>
+<div>配对码（有效期至 %s）：</div><div class="pin">%s</div>
+<div>持久访问令牌：<code>%s</code></div>
+<form method="post" action="/api/pin/regen"><button>重新生成配对码</button></form></div>
 <div class="card">
 <div>状态：<b>%s</b></div>
 <div>ffmpeg：%s</div>
-<div>编码器：配置 %s，实际 %s（NVENC/AMF/QSV 自动探测，x264 兜底）</div>
-<div>捕获：%s（auto=DXGI，失败自动降级 GDI）</div>
+<div>编码器：配置 %s，实际使用 %s（自动探测 NVENC/AMF/QSV，libx264 作为后备）</div>
+<div>画面捕获：%s（auto 为 DXGI，失败时自动降级为 GDI）</div>
 <div>端口：控制 TCP %d / 视频 UDP %d / 音频 UDP %d</div>
-<div>文件互传目录：%s</div>
-<form method="post" action="/api/stream/stop"><button>停止推流</button></form>
+<div>文件传输目录：%s</div>
+<form method="post" action="/api/stream/stop"><button>停止串流</button></form>
 </div><p>页面每 3 秒自动刷新 · %s</p></body></html>`,
 		strings.Join(localIPv4s(), " / "), st["pin_expiry"], st["pin"],
 		st["token"], streamText, ffmpegText, st["encoder_config"], encText,

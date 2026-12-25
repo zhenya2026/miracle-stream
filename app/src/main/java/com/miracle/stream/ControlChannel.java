@@ -276,8 +276,8 @@ final class ControlChannel {
                 }
                 if (connectAttempts >= 40 && !connectFailNotified) {
                     connectFailNotified = true;
-                    logger.log("control 20 秒未连上（VERIFY_CONNECT 没回来），继续重试");
-                    callback.onDisconnected("控制通道连不上（主机没回 VERIFY_CONNECT）");
+                    logger.log("control 20 秒内未建立连接（未收到 VERIFY_CONNECT），继续重试");
+                    callback.onDisconnected("控制通道连接失败（主机未返回 VERIFY_CONNECT）");
                 }
             }
             return;

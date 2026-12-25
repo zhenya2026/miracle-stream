@@ -55,14 +55,14 @@ import java.util.function.Supplier;
  * 我的设备极简：状态 + 设备卡片 + 重新找电脑；点卡片进设备详情（进入桌面/
  * 文件传输/观看模式/终端/更多工具/快速启动），卡片上的「连接」按钮直接进桌面。
  * 远程协助：5G 直连 + 手动 IP。我的：分类设置（全部写 SharedPreferences
- * 真实生效）+ 问题日志。
+ * 真实生效）+ 诊断日志。
  * 双模式：自研主机（奇迹串流主机程序）与星核（Gs* 栈）同时扫描、各自出卡片，
  * 同一台电脑两张卡都显示；文件/关机等自研专属功能在星核详情标注不可用。
  *
  * 两端自研协议端口（与 Protocol.java 对齐，改端口必须两端同步）：
  *   控制 TCP 47990：配对鉴权/输入/文件/剪贴板/麦克风/关机（与电脑小助手共用）。
  *   视频 UDP 47991、音频 UDP 47992：电脑→手机，手机先 ping 电脑据源地址回送。
- *   发现 UDP 47995：手机广播 MIRACLE_DISCOVER、主机单播回复 JSON（名称+IP），
+ *   已发现 UDP 47995：手机广播 MIRACLE_DISCOVER、主机单播回复 JSON（名称+IP），
  *                   与 host/discovery.go 对齐；仅局域网，路由器不用转发。实现收在
  *                   HostScanner 内部，本界面只收 Callback 结果。
  * 5G/外网直连时路由器转发 TCP 47990 + UDP 47991 + UDP 47992 到电脑内网 IP。
@@ -125,7 +125,7 @@ public class MainActivity extends Activity {
     private TextView logView;
     private ScrollView logScroll;
     private final List<Runnable> settingRefreshers = new ArrayList<>();
-    private String netTestValue = "点此测试";
+    private String netTestValue = "点击测试";
     // 设备详情当前设备
     private String detailIp = "";
     private String detailName = "";
@@ -174,7 +174,7 @@ public class MainActivity extends Activity {
         headerTexts.setOrientation(LinearLayout.VERTICAL);
         headerTexts.setPadding(dp(14), 0, 0, 0);
         headerTexts.addView(text("奇迹串流", 28, TEXT, true));
-        headerTexts.addView(text("点一下电脑，就能用手机看和操作它", 14, SUB, false));
+        headerTexts.addView(text("选择设备即可开始远程串流与控制", 14, SUB, false));
         header.addView(headerTexts);
         root.addView(header, withBottom(matchWrap(), 18));
 
@@ -191,17 +191,17 @@ public class MainActivity extends Activity {
         statusCard.addView(statusRow);
         root.addView(statusCard, withBottom(matchWrap(), 16));
 
-        // 星核配对 PIN 面板：未配对连星核时大字显示，电脑端输入后自动继续
+        // 星核配对 PIN 面板：未配对连星核时大字显示，计算机端输入后自动继续
         pinPanel = card();
         pinPanel.setVisibility(View.GONE);
-        TextView pinTitle = text("在电脑星核里输入这个 PIN", 17, TEXT, true);
+        TextView pinTitle = text("请在计算机端星核中输入此 PIN", 17, TEXT, true);
         pinTitle.setGravity(Gravity.CENTER);
         pinPanel.addView(pinTitle);
         pinView = text("", 48, TEAL, true);
         pinView.setGravity(Gravity.CENTER);
         pinView.setPadding(0, dp(6), 0, dp(2));
         pinPanel.addView(pinView);
-        TextView pinHint = text("输完点电脑上的确认，手机这边会自动继续连接", 13, SUB, false);
+        TextView pinHint = text("输入后点击计算机端的确认按钮，手机将自动继续连接", 13, SUB, false);
         pinHint.setGravity(Gravity.CENTER);
         pinPanel.addView(pinHint);
         root.addView(pinPanel, withBottom(matchWrap(), 16));
@@ -249,18 +249,18 @@ public class MainActivity extends Activity {
         executor.execute(() -> {
             try {
                 probe = new Probe(getFilesDir(), this::appendLog);
-                appendLog("探针就绪");
+                appendLog("初始化完成");
             } catch (Exception e) {
                 appendLog("初始化失败: " + e);
-                setStatus("初始化失败，去「我的」页看问题日志", false);
+                setStatus("初始化失败，请在「我的」页面查看诊断日志", false);
             }
         });
-        // 启动模式：关掉自动找电脑时打开不扫描，等用户点「重新找电脑」
+        // 启动模式：关掉自动搜索设备时打开不扫描，等用户点「重新找电脑」
         if (sp("stream").getBoolean("autoScan", true)) {
             startScan();
         } else {
             emptyView.setVisibility(View.VISIBLE);
-            setStatus("点「重新找电脑」开始找电脑", false);
+            setStatus("点击「重新搜索」查找可用设备", false);
         }
     }
 
@@ -301,14 +301,14 @@ public class MainActivity extends Activity {
         hostList.setOrientation(LinearLayout.VERTICAL);
         devicesPanel.addView(hostList);
 
-        emptyView = text("还没找到电脑\n确认电脑开着、串流程序开着，手机和电脑连同一个 WiFi",
+        emptyView = text("未发现可用设备\n请确认计算机已开机、主机程序正在运行，且手机与计算机连接同一 WiFi 网络",
                 15, SUB, false);
         emptyView.setGravity(Gravity.CENTER);
         emptyView.setPadding(dp(8), dp(18), dp(8), dp(18));
         emptyView.setVisibility(View.GONE);
         devicesPanel.addView(emptyView);
 
-        rescanButton = bigButton("🔍 重新找电脑", true, v -> {
+        rescanButton = bigButton("🔍 重新搜索", true, v -> {
             suppressAutoRemoteOnce = false;
             startScan();
         });
@@ -319,19 +319,19 @@ public class MainActivity extends Activity {
 
     private void buildAssistPanel() {
         assistPanel.addView(text("远程协助", 24, TEXT, true));
-        TextView sub = text("不在家时，用手机流量连家里电脑", 14, SUB, false);
+        TextView sub = text("通过移动网络远程连接家中计算机", 14, SUB, false);
         sub.setPadding(0, dp(4), 0, dp(16));
         assistPanel.addView(sub);
 
         // 5G/外网直连卡：域名或公网 IP + 配对码，记住；局域网扫不到自动切这里
         LinearLayout remoteCard = card();
-        remoteCard.addView(text("🌐 5G / 在外面连接", 18, TEXT, true));
-        TextView remoteHint = text("填家里电脑的地址和配对码，路由器要先做好端口转发",
+        remoteCard.addView(text("🌐 远程连接（5G / 外网）", 18, TEXT, true));
+        TextView remoteHint = text("输入计算机的远程地址与配对码；使用前需在路由器中配置端口转发",
                 13, SUB, false);
         remoteHint.setPadding(0, dp(4), 0, dp(8));
         remoteCard.addView(remoteHint);
         remoteHostInput = new EditText(this);
-        remoteHostInput.setHint("家里电脑的地址（域名或公网 IP）");
+        remoteHostInput.setHint("计算机远程地址（域名或公网 IP）");
         remoteHostInput.setHintTextColor(FAINT);
         remoteHostInput.setTextColor(TEXT);
         remoteHostInput.setInputType(InputType.TYPE_CLASS_TEXT
@@ -340,7 +340,7 @@ public class MainActivity extends Activity {
         styleInput(remoteHostInput);
         remoteCard.addView(remoteHostInput, withBottom(matchWrap(), 10));
         remoteCodeInput = new EditText(this);
-        remoteCodeInput.setHint("配对码（电脑上显示的那串）");
+        remoteCodeInput.setHint("配对码（主机程序界面显示）");
         remoteCodeInput.setHintTextColor(FAINT);
         remoteCodeInput.setTextColor(TEXT);
         remoteCodeInput.setInputType(InputType.TYPE_CLASS_TEXT
@@ -348,11 +348,11 @@ public class MainActivity extends Activity {
         remoteCodeInput.setText(sp("helper").getString("token", ""));
         styleInput(remoteCodeInput);
         remoteCard.addView(remoteCodeInput, withBottom(matchWrap(), 12));
-        remoteCard.addView(bigButton("连接家里电脑", true, v -> {
+        remoteCard.addView(bigButton("连接远程计算机", true, v -> {
             String host = remoteHostInput.getText().toString().trim();
             String code = remoteCodeInput.getText().toString().trim();
             if (host.isEmpty()) {
-                Toast.makeText(this, "先填域名或公网 IP", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "请输入域名或公网 IP", Toast.LENGTH_SHORT).show();
                 return;
             }
             saveRemote(host, code);
@@ -368,7 +368,7 @@ public class MainActivity extends Activity {
             refreshSettings();
         });
         remoteRow.addView(autoRemoteButton);
-        Button portButton = smallButton("需要先设置路由器，点这里看",
+        Button portButton = smallButton("端口转发配置说明",
                 v -> showPortDialog());
         LinearLayout.LayoutParams portLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -392,7 +392,7 @@ public class MainActivity extends Activity {
         // 手动 IP 连接：扫不到时直接填地址
         LinearLayout manualCard = card();
         manualCard.addView(text("⌨ 手动连接", 18, TEXT, true));
-        TextView manualHint = text("扫不到时，手动填电脑地址", 13, SUB, false);
+        TextView manualHint = text("未自动发现设备时，可手动输入计算机地址", 13, SUB, false);
         manualHint.setPadding(0, dp(4), 0, dp(8));
         manualCard.addView(manualHint);
         ipInput = new EditText(this);
@@ -403,10 +403,10 @@ public class MainActivity extends Activity {
         ipInput.setText(sp("probe").getString("ip", ""));
         styleInput(ipInput);
         manualCard.addView(ipInput, withBottom(matchWrap(), 10));
-        manualCard.addView(bigButton("连接这台电脑（自研主机）", true, v -> {
+        manualCard.addView(bigButton("连接此设备（奇迹串流主机）", true, v -> {
             String ip = ipInput.getText().toString().trim();
             if (ip.isEmpty()) {
-                Toast.makeText(this, "先填电脑 IP", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "请输入计算机 IP 地址", Toast.LENGTH_SHORT).show();
                 return;
             }
             sp("stream").edit().putBoolean("viewOnly", false).apply();
@@ -415,7 +415,7 @@ public class MainActivity extends Activity {
         manualCard.addView(bigButton("连接星核（手动IP）", false, v -> {
             String ip = ipInput.getText().toString().trim();
             if (ip.isEmpty()) {
-                Toast.makeText(this, "先填电脑 IP", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "请输入计算机 IP 地址", Toast.LENGTH_SHORT).show();
                 return;
             }
             sp("stream").edit().putBoolean("viewOnly", false).apply();
@@ -424,7 +424,7 @@ public class MainActivity extends Activity {
         assistPanel.addView(manualCard, withBottom(matchWrap(), 16));
     }
 
-    // ---------- 页签三：我的（分类设置 + 问题日志） ----------
+    // ---------- 页签三：我的（分类设置 + 诊断日志） ----------
     // 每行：名称 + 当前值 + ›，点行切换/弹窗，全部写 SharedPreferences 真实生效。
     // prefs 约定（文件/键）：stream/bitrate|fps|width|height|lowLatency|muted|
     // inputMode|mouseSpeedIdx|perfOverlay|autoScan|viewOnly，remote/auto，
@@ -432,13 +432,13 @@ public class MainActivity extends Activity {
 
     private void buildMinePanel() {
         minePanel.addView(text("我的", 24, TEXT, true));
-        TextView sub = text("设置点一下就能改，下次连接自动生效", 14, SUB, false);
+        TextView sub = text("各项设置将在下次连接时自动生效", 14, SUB, false);
         sub.setPadding(0, dp(4), 0, dp(16));
         minePanel.addView(sub);
 
         // 网络
         LinearLayout net = categoryCard(minePanel, "网络");
-        choiceRow(net, "带宽限制", "限制串流最高码率，自动=不限制",
+        choiceRow(net, "带宽限制", "限制串流最大码率；「自动」表示不设上限",
                 new String[]{"自动", "8M", "14M", "30M"},
                 () -> {
                     int br = sp("stream").getInt("bitrate", 14000);
@@ -451,7 +451,7 @@ public class MainActivity extends Activity {
                 },
                 idx -> sp("stream").edit().putInt("bitrate",
                         new int[]{0, 8000, 14000, 30000}[idx]).apply());
-        toggleRow(net, "直接连接", "局域网扫不到时，自动连远程协助里填的地址",
+        toggleRow(net, "直接连接", "局域网未发现设备时，自动连接远程协助中配置的地址",
                 () -> sp("remote").getBoolean("auto", true),
                 on -> {
                     sp("remote").edit().putBoolean("auto", on).apply();
@@ -459,16 +459,16 @@ public class MainActivity extends Activity {
                         autoRemoteButton.setText(autoRemoteLabel());
                     }
                 }, "开", "关");
-        settingRow(net, "网络测试", "测到电脑的连接延迟", () -> netTestValue,
+        settingRow(net, "网络测试", "测试与目标计算机的网络延迟", () -> netTestValue,
                 v -> runNetworkTest(), true);
-        toggleRow(net, "低延迟模式", "优先低延迟，画面细节略降",
+        toggleRow(net, "低延迟模式", "优先降低延迟，画面细节略有降低",
                 () -> sp("stream").getBoolean("lowLatency", true),
                 on -> sp("stream").edit().putBoolean("lowLatency", on).apply(),
                 "开", "关");
 
         // 视频
         LinearLayout video = categoryCard(minePanel, "视频");
-        choiceRow(video, "画质预设", "一键同时定帧率和码率",
+        choiceRow(video, "画质预设", "同时设置帧率与码率",
                 new String[]{"流畅（60帧 · 8M）", "均衡（90帧 · 14M）",
                         "清晰（120帧 · 30M）"},
                 () -> {
@@ -493,7 +493,7 @@ public class MainActivity extends Activity {
                         .putInt("fps", PRESET_FPS[idx])
                         .putInt("bitrate", PRESET_BR[idx]).apply());
         final int[][] resolutions = {{2340, 1080}, {1950, 900}, {1560, 720}};
-        choiceRow(video, "分辨率", "串流画面分辨率，低一档更流畅省流量",
+        choiceRow(video, "分辨率", "串流画面分辨率；较低分辨率更流畅且节省流量",
                 new String[]{"2340x1080", "1950x900", "1560x720"},
                 () -> {
                     int w = sp("stream").getInt("width", 2340);
@@ -509,7 +509,7 @@ public class MainActivity extends Activity {
                         .putInt("width", resolutions[idx][0])
                         .putInt("height", resolutions[idx][1]).apply());
         final int[] fpsOptions = {30, 60, 90, 120, 144};
-        choiceRow(video, "帧率", "画面每秒帧数，越高越顺滑也越费流量",
+        choiceRow(video, "帧率", "每秒画面帧数；帧率越高越流畅，流量消耗也越大",
                 new String[]{"30帧", "60帧", "90帧", "120帧", "144帧"},
                 () -> {
                     int fps = sp("stream").getInt("fps", 60);
@@ -521,45 +521,45 @@ public class MainActivity extends Activity {
                 () -> sp("stream").getInt("fps", 60) + "帧",
                 idx -> sp("stream").edit().putInt("fps", fpsOptions[idx]).apply());
         infoRow(video, "HDR", null, "不支持", false, null);
-        infoRow(video, "显示样式", "固定完整显示，不裁切画面", "完整显示", true,
-                "画面按电脑原始比例完整显示，不拉伸不变形；"
-                        + "比例对不上时两侧或上下留黑边。");
-        infoRow(video, "硬件解码", "固定使用手机硬件解码，省电低延迟",
+        infoRow(video, "显示样式", "固定为完整显示，不裁切画面", "完整显示", true,
+                "画面按计算机原始比例完整显示，不拉伸、不变形；"
+                        + "比例不一致时，两侧或上下将保留黑边。");
+        infoRow(video, "硬件解码", "固定使用硬件解码，降低功耗与延迟",
                 "MediaCodec硬解", true,
-                "视频解码固定走手机的 MediaCodec 硬件解码，不走软件解码。");
+                "视频解码固定使用 MediaCodec 硬件解码，不使用软件解码。");
 
         // 音频
         LinearLayout audio = categoryCard(minePanel, "音频");
-        toggleRow(audio, "声音", "串流时播放电脑声音",
+        toggleRow(audio, "声音", "串流时播放计算机音频",
                 () -> !sp("stream").getBoolean("muted", false),
                 on -> sp("stream").edit().putBoolean("muted", !on).apply(),
                 "开", "关");
-        infoRow(audio, "麦克风", "把手机麦克风传给电脑", "串流中开启", true,
-                "麦克风在串流画面的菜单里开启/关闭，这里不单独设开关。");
+        infoRow(audio, "麦克风", "将手机麦克风音频传输至计算机", "串流中开启", true,
+                "麦克风可在串流界面的菜单中开启或关闭，此处不单独设置。");
         infoRow(audio, "立体声", "固定采样率", "48kHz", true,
-                "声音固定 48kHz 立体声传输，不用调。");
+                "音频固定以 48kHz 立体声传输，无需调整。");
 
         // 输入
         LinearLayout input = categoryCard(minePanel, "输入");
         final String[] inputNames = {"鼠标", "触摸", "手柄"};
-        choiceRow(input, "默认操作方式", "进串流时先用哪种方式操作",
-                new String[]{"鼠标（滑动移动光标）", "触摸（点哪到哪）",
+        choiceRow(input, "默认操作方式", "进入串流时默认使用的操作方式",
+                new String[]{"鼠标（滑动移动光标）", "触摸（点击定位）",
                         "手柄（虚拟手柄）"},
                 () -> clamp(sp("stream").getInt("inputMode", 0), 0, 2),
                 () -> inputNames[clamp(sp("stream").getInt("inputMode", 0), 0, 2)],
                 idx -> sp("stream").edit().putInt("inputMode", idx).apply());
-        toggleRow(input, "触控屏作触控板", "开=滑动移光标，关=点哪到哪",
+        toggleRow(input, "触控屏作触控板", "开启：滑动移动光标；关闭：点击定位",
                 () -> sp("stream").getInt("inputMode", 0) == 0,
                 on -> sp("stream").edit()
                         .putInt("inputMode", on ? 0 : 1).apply(),
                 "开", "关");
         final String[] speedNames = {"慢", "中", "快"};
-        choiceRow(input, "光标速度", "鼠标模式下滑动画面的速度",
+        choiceRow(input, "光标速度", "鼠标模式下滑动移动光标的速度",
                 speedNames,
                 () -> clamp(sp("stream").getInt("mouseSpeedIdx", 1), 0, 2),
                 () -> speedNames[clamp(sp("stream").getInt("mouseSpeedIdx", 1), 0, 2)],
                 idx -> sp("stream").edit().putInt("mouseSpeedIdx", idx).apply());
-        toggleRow(input, "同步剪贴板", "手机和电脑剪贴板自动互通（自研主机）",
+        toggleRow(input, "同步剪贴板", "手机与计算机剪贴板自动同步（奇迹串流主机）",
                 () -> sp("helper").getBoolean("clipboardAuto", false),
                 on -> sp("helper").edit().putBoolean("clipboardAuto", on).apply(),
                 "开", "关");
@@ -567,14 +567,14 @@ public class MainActivity extends Activity {
         // 手柄
         LinearLayout pad = categoryCard(minePanel, "手柄");
         final String[] skinNames = {"Xbox", "PS", "Switch"};
-        choiceRow(pad, "皮肤", "虚拟手柄按键长相",
+        choiceRow(pad, "样式", "虚拟手柄按键样式",
                 skinNames,
                 () -> clamp(sp("gamepad").getInt("skin", 0), 0, 2),
                 () -> skinNames[clamp(sp("gamepad").getInt("skin", 0), 0, 2)],
                 idx -> sp("gamepad").edit().putInt("skin", idx).apply());
         final float[] deadzones = {0f, 0.06f, 0.12f, 0.20f};
         final String[] deadzoneNames = {"0%", "6%", "12%", "20%"};
-        choiceRow(pad, "摇杆死区", "摇杆推过这个范围才算动，防漂移",
+        choiceRow(pad, "摇杆死区", "摇杆超出此范围才视为输入，防止漂移",
                 deadzoneNames,
                 () -> {
                     float dz = sp("gamepad").getFloat("deadzone", 0.12f);
@@ -586,36 +586,36 @@ public class MainActivity extends Activity {
                 () -> Math.round(sp("gamepad").getFloat("deadzone", 0.12f) * 100) + "%",
                 idx -> sp("gamepad").edit()
                         .putFloat("deadzone", deadzones[idx]).apply());
-        toggleRow(pad, "震动模拟", "按虚拟手柄按键时手机震一下",
+        toggleRow(pad, "震动模拟", "按下虚拟手柄按键时触发手机震动反馈",
                 () -> sp("gamepad").getBoolean("vibrate", true),
                 on -> sp("gamepad").edit().putBoolean("vibrate", on).apply(),
                 "开", "关");
-        toggleRow(pad, "反转技能键", "A/B 键互换（部分游戏确认取消反着来）",
+        toggleRow(pad, "反转技能键", "交换 A/B 键功能（适用于确认与取消键位相反的游戏）",
                 () -> sp("gamepad").getBoolean("swapAB", false),
                 on -> sp("gamepad").edit().putBoolean("swapAB", on).apply(),
                 "开", "关");
-        infoRow(pad, "自动检测按游戏切布局", "认出游戏后自动切皮肤和布局",
+        infoRow(pad, "按游戏自动切换布局", "识别游戏后自动切换手柄样式与布局",
                 "已开启", true,
-                "串流中会自动识别电脑上运行的游戏，"
-                        + "切到该游戏的手柄皮肤和按键布局，不用手动换。");
+                "串流过程中将自动识别计算机上运行的游戏，"
+                        + "并切换至该游戏对应的手柄样式与按键布局，无需手动调整。");
 
         // 常规
         LinearLayout general = categoryCard(minePanel, "常规");
-        toggleRow(general, "性能信息叠加", "串流画面上显示帧率/码率等信息",
+        toggleRow(general, "性能信息叠加", "在串流画面上显示帧率、码率等性能信息",
                 () -> sp("stream").getBoolean("perfOverlay", true),
                 on -> sp("stream").edit().putBoolean("perfOverlay", on).apply(),
                 "开", "关");
-        toggleRow(general, "启动模式", "打开 App 自动找电脑；关掉后手动点重新找电脑",
+        toggleRow(general, "启动模式", "启动应用时自动搜索设备；关闭后需手动重新搜索",
                 () -> sp("stream").getBoolean("autoScan", true),
                 on -> sp("stream").edit().putBoolean("autoScan", on).apply(),
-                "自动找电脑", "手动");
-        infoRow(general, "帧速调节", "帧率和码率随画质预设一起调",
+                "自动搜索设备", "手动");
+        infoRow(general, "帧速调节", "帧率与码率随画质预设同步调整",
                 "跟随画质预设", true,
-                "帧速不单独调：改上面的画质预设或帧率/带宽限制即可，"
-                        + "串流中菜单里也能切画质档。");
+                "帧率不单独调整：修改上方画质预设或帧率、带宽限制即可，"
+                        + "也可在串流菜单中切换画质档位。");
 
-        // 问题日志
-        minePanel.addView(sectionLabel("问题日志"), withBottom(matchWrap(), 8));
+        // 诊断日志
+        minePanel.addView(sectionLabel("诊断日志"), withBottom(matchWrap(), 8));
         LinearLayout logCard = card();
         LinearLayout logRow = new LinearLayout(this);
         logRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -738,7 +738,7 @@ public class MainActivity extends Activity {
                 message == null ? null : v -> new AlertDialog.Builder(this)
                         .setTitle(name)
                         .setMessage(message)
-                        .setPositiveButton("知道了", null)
+                        .setPositiveButton("确定", null)
                         .show(), enabled);
     }
 
@@ -758,9 +758,9 @@ public class MainActivity extends Activity {
         if (targets.isEmpty()) {
             new AlertDialog.Builder(this)
                     .setTitle("网络测试")
-                    .setMessage("还没存过电脑地址。先连一次电脑，"
-                            + "或在「远程协助」里填远程地址，再回来测。")
-                    .setPositiveButton("知道了", null)
+                    .setMessage("尚未保存计算机地址。请先连接一次设备，"
+                            + "或在「远程协助」中填写远程地址后再进行测试。")
+                    .setPositiveButton("确定", null)
                     .show();
             return;
         }
@@ -795,9 +795,9 @@ public class MainActivity extends Activity {
                 refreshSettings();
                 new AlertDialog.Builder(this)
                         .setTitle("网络测试结果")
-                        .setMessage(result + "\n\n延迟越低越跟手；"
-                                + "局域网一般几毫秒到几十毫秒，5G 远程几十到一百多毫秒。")
-                        .setPositiveButton("知道了", null)
+                        .setMessage(result + "\n\n延迟越低，操作响应越及时；"
+                                + "局域网延迟通常为数毫秒至数十毫秒，5G 远程连接通常为数十至一百余毫秒。")
+                        .setPositiveButton("确定", null)
                         .show();
             });
         }, "net-test");
@@ -891,12 +891,12 @@ public class MainActivity extends Activity {
         powerRow.addView(detailButton(gs ? "🔄 重启\n星核不可用" : "🔄 重启", gs,
                 v -> {
                     if (gs) gsUnavailable("远程重启");
-                    else confirmPower("restart", "重启");
+                    else confirmPower("restart", "重新启动计算机");
                 }), gridLp(true));
         powerRow.addView(detailButton(gs ? "⏻ 关机\n星核不可用" : "⏻ 关机", gs,
                 v -> {
                     if (gs) gsUnavailable("远程关机");
-                    else confirmPower("shutdown", "关机");
+                    else confirmPower("shutdown", "关闭计算机");
                 }), gridLp(true));
         moreCard.addView(powerRow);
         if (!gs) {
@@ -916,8 +916,8 @@ public class MainActivity extends Activity {
         LinearLayout quickCard = card();
         quickCard.addView(bigButton("🖥 进入桌面", false, v -> enterDesktop(false)),
                 withBottom(matchWrap(), 8));
-        quickCard.addView(text("主机目前只提供桌面，没有单独的应用列表；"
-                + "进桌面后打开电脑上的程序即可。", 13, SUB, false));
+        quickCard.addView(text("主机目前仅提供桌面串流，未提供独立应用列表；"
+                + "进入桌面后即可打开计算机上的程序。", 13, SUB, false));
         detailPanel.addView(quickCard, withBottom(matchWrap(), 10));
     }
 
@@ -954,9 +954,9 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle(feature + "：星核不可用")
                 .setMessage("「" + feature + "」是奇迹串流主机程序的功能，"
-                        + "星核连接用不了。想用这个功能，"
-                        + "在设备列表里选同一台电脑的「奇迹串流」卡片连接。")
-                .setPositiveButton("知道了", null)
+                        + "星核连接不支持此功能。如需使用，"
+                        + "请在设备列表中选择同一台计算机的「奇迹串流」设备进行连接。")
+                .setPositiveButton("确定", null)
                 .show();
     }
 
@@ -973,9 +973,9 @@ public class MainActivity extends Activity {
     private void showTerminalDialog() {
         new AlertDialog.Builder(this)
                 .setTitle("终端")
-                .setMessage("暂不支持远程终端。需要操作电脑时点「进入桌面」，"
-                        + "在桌面里打开终端程序即可。")
-                .setPositiveButton("知道了", null)
+                .setMessage("暂不支持远程终端。如需操作计算机，请点击「进入桌面」，"
+                        + "并在桌面中打开终端程序。")
+                .setPositiveButton("确定", null)
                 .show();
     }
 
@@ -986,7 +986,7 @@ public class MainActivity extends Activity {
     private String helperTokenOrToast() {
         String token = sp("helper").getString("token", "").trim();
         if (token.isEmpty()) {
-            Toast.makeText(this, "还没配对，先点「进入桌面」连一次配对",
+            Toast.makeText(this, "尚未配对，请先点击「进入桌面」完成首次配对",
                     Toast.LENGTH_LONG).show();
             return null;
         }
@@ -1009,8 +1009,8 @@ public class MainActivity extends Activity {
         if (helperTokenOrToast() == null) return;
         new AlertDialog.Builder(this)
                 .setTitle("文件传输")
-                .setMessage("和「" + detailName + "」互传文件，走局域网直连。")
-                .setItems(new String[]{"发送文件到电脑", "从电脑接收文件"}, (d, which) -> {
+                .setMessage("与「" + detailName + "」传输文件，优先使用局域网直连。")
+                .setItems(new String[]{"发送文件至计算机", "从计算机接收文件"}, (d, which) -> {
                     if (which == 0) {
                         pendingFileIp = detailIp;
                         pendingFileName = detailName;
@@ -1031,7 +1031,7 @@ public class MainActivity extends Activity {
         if (token == null) return;
         String host = detailIp;
         HelperClient helper = newDetailHelper(host, token);
-        Toast.makeText(this, "正在拉电脑文件列表…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "正在获取计算机文件列表…", Toast.LENGTH_SHORT).show();
         helper.listFiles(new HelperClient.ListCallback() {
             @Override
             public void onSuccess(List<HelperClient.FileInfo> files) {
@@ -1043,14 +1043,14 @@ public class MainActivity extends Activity {
             public void onError(String message) {
                 helper.close();
                 runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                        "拉文件列表失败：" + message, Toast.LENGTH_LONG).show());
+                        "获取文件列表失败：" + message, Toast.LENGTH_LONG).show());
             }
         });
     }
 
     private void showRemoteFileList(String host, List<HelperClient.FileInfo> files) {
         if (files == null || files.isEmpty()) {
-            Toast.makeText(this, "电脑端没有可接收的文件", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "计算机端暂无可接收文件", Toast.LENGTH_LONG).show();
             return;
         }
         String[] labels = new String[files.size()];
@@ -1058,7 +1058,7 @@ public class MainActivity extends Activity {
             labels[i] = files.get(i).name + "（" + formatBytes(files.get(i).size) + "）";
         }
         new AlertDialog.Builder(this)
-                .setTitle("点文件接收到手机")
+                .setTitle("点击文件即可接收至手机")
                 .setItems(labels, (d, which) -> {
                     String token = helperTokenOrToast();
                     if (token == null) return;
@@ -1108,13 +1108,13 @@ public class MainActivity extends Activity {
                 long size = querySize(uri);
                 if (size < 0) {
                     runOnUiThread(() -> Toast.makeText(this,
-                            "拿不到这个文件的大小，无法发送，换个文件试试",
+                            "无法获取该文件大小，无法发送，请更换文件后重试",
                             Toast.LENGTH_LONG).show());
                     return;
                 }
                 appendLog("发送文件 " + name + "（" + size + " 字节）到电脑 " + host);
                 in = getContentResolver().openInputStream(uri);
-                if (in == null) throw new IllegalStateException("打不开这个文件");
+                if (in == null) throw new IllegalStateException("无法打开该文件");
                 final InputStream stream = in;
                 HelperClient helper = newDetailHelper(host, token);
                 runOnUiThread(() -> showTransferProgress("正在发送 " + name));
@@ -1178,7 +1178,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // 传输进度弹窗：路线 + 百分比 + 已传/总量 + 速度 + 预计剩余
+    // 传输进度弹窗：连接路线 + 百分比 + 已传/总量 + 速度 + 预计剩余
     private void showTransferProgress(String title) {
         dismissTransfer();
         transferRoute = "";
@@ -1272,11 +1272,11 @@ public class MainActivity extends Activity {
         String host = detailIp;
         new AlertDialog.Builder(this)
                 .setTitle("远程" + label)
-                .setMessage("确定要让「" + detailName + "」" + label + "吗？")
+                .setMessage("确定要对「" + detailName + "」执行" + label + "操作吗？")
                 .setPositiveButton("继续", (d, w) -> new AlertDialog.Builder(this)
                         .setTitle("再次确认")
-                        .setMessage("电脑将" + label + "，没保存的东西会丢。"
-                                + "真的" + label + "？")
+                        .setMessage("执行后计算机将立即" + (label.startsWith("关闭") ? "关机" : "重启") + "，未保存的数据将会丢失。"
+                                + "确定要执行吗？")
                         .setPositiveButton("确认" + label, (d2, w2) -> {
                             HelperClient helper = newDetailHelper(host, token);
                             helper.power(action, new HelperClient.SimpleCallback() {
@@ -1316,8 +1316,8 @@ public class MainActivity extends Activity {
         if (macBytes == null) {
             new AlertDialog.Builder(this)
                     .setTitle("远程开机")
-                    .setMessage("还没记录这台电脑的MAC，先连一次")
-                    .setPositiveButton("知道了", null)
+                    .setMessage("尚未记录该设备的 MAC 地址，请先连接一次")
+                    .setPositiveButton("确定", null)
                     .show();
             return;
         }
@@ -1342,7 +1342,7 @@ public class MainActivity extends Activity {
                 }
                 appendLog("已发送远程开机魔术包 MAC=" + mac + " ip=" + ip);
                 runOnUiThread(() -> Toast.makeText(this,
-                        "已发送远程开机信号（电脑需开启网络唤醒，稍等几十秒再找电脑）",
+                        "远程开机信号已发送（计算机需启用网络唤醒，请等待数十秒后重新搜索设备）",
                         Toast.LENGTH_LONG).show());
             } catch (Exception e) {
                 appendLog("远程开机发送失败: " + e.getMessage());
@@ -1402,10 +1402,10 @@ public class MainActivity extends Activity {
             streamedOnce = false;
             suppressAutoRemoteOnce = true; // 刚手动退出，别又自动连回去
             if (sp("stream").getBoolean("autoScan", true)) {
-                setStatus("已断开串流，重新扫描电脑…", true);
+                setStatus("串流已断开，正在重新搜索设备…", true);
                 startScan();
             } else {
-                setStatus("已断开串流，点「重新找电脑」再找", false);
+                setStatus("串流已断开，点击「重新搜索」可再次查找设备", false);
             }
         }
     }
@@ -1441,7 +1441,7 @@ public class MainActivity extends Activity {
         pendingScans = 2; // 自研 + 星核，两个都结束才判定没发现/自动切远程
         scanFoundTotal = 0;
         scanCancelledAny = false;
-        setStatus("正在发现局域网里的电脑…", true);
+        setStatus("正在搜索局域网设备…", true);
         scanner = new HostScanner(this, this::appendLog, new HostScanner.Callback() {
             @Override
             public void onFound(String ip, String hostname, String source) {
@@ -1480,27 +1480,27 @@ public class MainActivity extends Activity {
             if (cancelled) scanCancelledAny = true;
             if (--pendingScans > 0) {
                 if (scanFoundTotal > 0 && !busy) {
-                    setStatus("发现电脑，点卡片查看", true);
+                    setStatus("已发现设备，点击卡片查看详情", true);
                 }
                 return;
             }
             scanning = false;
             if (busy) return;
             if (scanFoundTotal > 0) {
-                setStatus("发现 " + scanFoundTotal + " 台电脑，点卡片查看", false);
+                setStatus("已发现 " + scanFoundTotal + " 台设备，点击卡片查看详情", false);
             } else if (!scanCancelledAny) {
                 // 局域网扫不到：填过远程主机且开了自动切换，就直接切远程连接（自研）
                 String remoteHost = sp("remote").getString("host", "").trim();
                 boolean auto = sp("remote").getBoolean("auto", true);
                 if (auto && !remoteHost.isEmpty() && !suppressAutoRemoteOnce) {
-                    setStatus("局域网没发现电脑，自动切远程连接…", true);
+                    setStatus("局域网未发现设备，正在自动切换至远程连接…", true);
                     appendLog("局域网未发现主机，自动切远程 " + remoteHost);
                     sp("stream").edit().putBoolean("viewOnly", false).apply();
                     connect(remoteHost, "远程电脑", true,
                             sp("helper").getString("token", ""));
                 } else {
                     emptyView.setVisibility(View.VISIBLE);
-                    setStatus("没发现电脑", false);
+                    setStatus("未发现设备", false);
                 }
             }
             suppressAutoRemoteOnce = false;
@@ -1565,7 +1565,7 @@ public class MainActivity extends Activity {
         row.addView(go);
         card.addView(row);
         hostList.addView(card, withBottom(matchWrap(), 12));
-        if (!busy) setStatus("发现电脑，点卡片查看", scanning);
+        if (!busy) setStatus("已发现设备，点击卡片查看详情", scanning);
     }
 
     // ---------- 配对码 / 远程设置 ----------
@@ -1584,7 +1584,7 @@ public class MainActivity extends Activity {
 
     private String autoRemoteLabel() {
         boolean on = sp("remote").getBoolean("auto", true);
-        return "家里没扫到时自动连：" + (on ? "开" : "关");
+        return "局域网未发现时自动连接：" + (on ? "开" : "关");
     }
 
     /** 首次连接/长按卡片：输入电脑主机程序上显示的配对码。 */
@@ -1596,13 +1596,13 @@ public class MainActivity extends Activity {
         input.setText(savedPairCode(host));
         new AlertDialog.Builder(this)
                 .setTitle("输入配对码")
-                .setMessage("配对码在电脑端主机程序界面上显示，填进来就能连「" + name
-                        + "」，以后这台电脑不用再填。")
+                .setMessage("配对码显示于计算机端主机程序界面，输入后即可连接「" + name
+                        + "」，后续连接该设备无需再次输入。")
                 .setView(input)
                 .setPositiveButton("连接", (d, w) -> {
                     String code = input.getText().toString().trim();
                     if (code.isEmpty()) {
-                        Toast.makeText(this, "先填配对码", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "请输入配对码", Toast.LENGTH_SHORT).show();
                         return;
                     }
                     connect(host, name, remote, code);
@@ -1612,36 +1612,36 @@ public class MainActivity extends Activity {
     }
 
     private void showPortDialog() {
-        String msg = "在家里路由器里做端口转发，转发到电脑的内网 IP（如 192.168.1.31）：\n\n"
-                + "• TCP " + PORT_CONTROL_TCP + "（控制：配对/键鼠手柄/文件/剪贴板/关机）\n"
+        String msg = "在路由器中配置端口转发，转发至计算机的内网 IP（如 192.168.1.31）：\n\n"
+                + "• TCP " + PORT_CONTROL_TCP + "（控制通道：配对、键鼠与手柄输入、文件传输、剪贴板、电源管理）\n"
                 + "• UDP " + PORT_VIDEO_UDP + "（视频画面）\n"
                 + "• UDP " + PORT_AUDIO_UDP + "（声音）\n\n"
-                + "就这三条。局域网发现走 UDP " + PORT_DISCOVERY_UDP
-                + " 广播，只在家里 WiFi 内用，路由器不用转发。\n\n"
-                + "另外两件事：\n"
-                + "1. 电脑内网 IP 最好在路由器里固定（DHCP 静态绑定），免得转发失效。\n"
-                + "2. 家里宽带要有公网 IP；没有的话开 DDNS 也连不上，先找运营商要公网 IP。"
-                + "域名填 DDNS 域名即可，IP 变了自动跟上。\n\n"
-                + "5G 下建议画质先降一档，稳了再往上加。";
+                + "共需转发以上三条规则。局域网发现使用 UDP " + PORT_DISCOVERY_UDP
+                + " 广播，仅在局域网内使用，无需配置路由器转发。\n\n"
+                + "其他说明：\n"
+                + "1. 建议在路由器中为计算机内网 IP 设置 DHCP 静态绑定，避免转发规则失效。\n"
+                + "2. 宽带需具备公网 IP；如无公网 IP，即使配置 DDNS 也无法连接，请先向运营商申请。"
+                + "地址可填写 DDNS 域名，公网 IP 变化时将自动更新解析。\n\n"
+                + "5G 连接时建议先降低一档画质，连接稳定后再逐步提高。";
         new AlertDialog.Builder(this)
                 .setTitle("路由器端口说明")
                 .setMessage(msg)
-                .setPositiveButton("知道了", null)
+                .setPositiveButton("确定", null)
                 .show();
     }
 
     // ---------- 一键连接：查主机 →（需要时）配对码鉴权 → 启动会话 ----------
-    // Probe 为自研协议垫片：pair(String) 用电脑端显示的配对码鉴权并保存主机
+    // Probe 为自研协议垫片：pair(String) 用计算机端显示的配对码鉴权并保存主机
     // 下发的持久口令；hasStoredServerCert() = 本地已存该主机口令，可免码直连。
 
     private void connect(String ip, String name, boolean remote, String pairCode) {
         if (busy) {
-            Toast.makeText(this, "正在连接，稍等", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "正在连接，请稍候", Toast.LENGTH_SHORT).show();
             return;
         }
         String code = pairCode == null ? "" : pairCode.trim();
         if (code.isEmpty()) {
-            // 没存过配对码：先让用户填电脑上显示的码，填完再连
+            // 没存过配对码：先让用户填计算机上显示的码，填完再连
             showPairCodeDialog(ip, name, remote);
             return;
         }
@@ -1650,14 +1650,14 @@ public class MainActivity extends Activity {
         stopScanners();
         sp("probe").edit().putString("ip", ip).apply();
         if (!remote) {
-            // 记住局域网地址：文件互传同一 WiFi 时优先走它直连高速
+            // 记住局域网地址：文件传输同一 WiFi 时优先走它直连高速
             sp("route").edit().putString("lanHost", ip).apply();
         }
         busy = true;
         setStatus("正在连接 " + name + (remote ? "（远程）" : "") + "…", true);
         executor.execute(() -> {
             try {
-                if (probe == null) throw new IllegalStateException("还没准备好，稍后再试");
+                if (probe == null) throw new IllegalStateException("尚未就绪，请稍后重试");
                 probe.host = ip;
                 appendLog("=== 一键连接 " + name + " @ " + ip
                         + (remote ? "（远程直连）" : "（局域网）") + " ===");
@@ -1670,17 +1670,17 @@ public class MainActivity extends Activity {
                     try {
                         probe.appList();
                     } catch (Exception e) {
-                        throw new IllegalStateException("已配对，但主机没响应（多半主机忙或网络问题，稍后重试，不要重新配对）: "
+                        throw new IllegalStateException("已配对，但主机无响应（可能为主机繁忙或网络异常，请稍后重试，无需重新配对）："
                                 + e.getMessage(), e);
                     }
                     paired = true;
-                    appendLog("已配对（本地有主机凭据），跳过配对码");
+                    appendLog("已配对（本地已保存主机凭据），跳过配对码验证");
                 } else {
-                    appendLog("本地无主机凭据，确定未配对，走配对码");
+                    appendLog("本地无主机凭据，尚未配对，将进行配对码验证");
                 }
 
                 if (!paired) {
-                    setStatus("正在用配对码和电脑鉴权…", true);
+                    setStatus("正在使用配对码与计算机进行身份验证…", true);
                     probe.pair(code);
                     setStatus("配对成功", true);
                     probe.appList();
@@ -1696,7 +1696,7 @@ public class MainActivity extends Activity {
                 if (remote) saveRemote(ip, effectiveCode);
 
                 if (probe.apps.isEmpty()) {
-                    throw new IllegalStateException("电脑主机程序没有可启动的画面");
+                    throw new IllegalStateException("主机程序无可启动的串流画面");
                 }
                 Probe.App target = probe.apps.get(0);
                 for (Probe.App app : probe.apps) {
@@ -1741,7 +1741,7 @@ public class MainActivity extends Activity {
                     appendLog("    原因: " + cause);
                     cause = cause.getCause();
                 }
-                setStatus("连接失败：检查配对码/主机程序/端口，去「我的」页复制问题日志",
+                setStatus("连接失败：检查配对码/主机程序/端口，去「我的」页复制诊断日志",
                         false);
             } finally {
                 busy = false;
@@ -1764,7 +1764,7 @@ public class MainActivity extends Activity {
 
     private void connectGs(String ip, String name) {
         if (busy) {
-            Toast.makeText(this, "正在连接，稍等", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "正在连接，请稍候", Toast.LENGTH_SHORT).show();
             return;
         }
         scanGeneration++; // 作废扫描回调，防停扫描的 onDone 干扰连接状态
@@ -1786,14 +1786,14 @@ public class MainActivity extends Activity {
                     try {
                         gsProbe.appList();
                     } catch (Exception e) {
-                        throw new IllegalStateException("已配对星核，但主机没响应（多半主机忙或网络问题，稍后重试，不要重新配对）: "
+                        throw new IllegalStateException("已配对星核，但主机无响应（可能为主机繁忙或网络异常，请稍后重试，无需重新配对）："
                                 + e.getMessage(), e);
                     }
                     appendLog("已配对星核（本地有证书），跳过 PIN");
                 } else {
                     String pin = String.format(Locale.US, "%04d",
                             new SecureRandom().nextInt(10000));
-                    appendLog("星核未配对，生成 PIN 等待电脑端输入");
+                    appendLog("星核未配对，生成 PIN 等待计算机端输入");
                     showPin(pin);
                     setStatus("在电脑星核里输入 PIN…", true);
                     gsProbe.pair(pin);
@@ -1842,7 +1842,7 @@ public class MainActivity extends Activity {
                     appendLog("    原因: " + cause);
                     cause = cause.getCause();
                 }
-                setStatus("星核连接失败：检查星核是否开着、PIN 是否输对，去「我的」页复制问题日志",
+                setStatus("星核连接失败：请检查星核是否运行、PIN 是否正确，并至「我的」页面复制诊断日志",
                         false);
             } finally {
                 busy = false;
@@ -1860,7 +1860,7 @@ public class MainActivity extends Activity {
                 setStatus("已断开", false);
             } catch (Exception e) {
                 appendLog("断开失败: " + e.getMessage());
-                setStatus("断开失败，看问题日志", false);
+                setStatus("断开失败，看诊断日志", false);
             } finally {
                 busy = false;
             }

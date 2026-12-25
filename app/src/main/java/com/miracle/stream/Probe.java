@@ -21,8 +21,8 @@ import java.util.Properties;
  *
  * <ul>
  *   <li>{@link #serverInfo()}：TCP 47990 连上读 hello（不鉴权、不消耗配对码），
- *       确认对方是奇迹串流电脑端。</li>
- *   <li>{@link #pair(String)}：用电脑端显示的 6 位配对码（或持久口令）做
+ *       确认对方是奇迹串流计算机端。</li>
+ *   <li>{@link #pair(String)}：用计算机端显示的 6 位配对码（或持久口令）做
  *       HMAC 鉴权；主机用配对码鉴权成功会在 auth_ok 里下发持久口令 token
  *       并轮换配对码，本类把 token 按主机落盘保存，之后免输码。</li>
  *   <li>{@link #hasStoredServerCert()}：本地已存该主机的持久口令 = 已配对。</li>
@@ -237,7 +237,7 @@ final class Probe {
 
     private Conn connect() throws Exception {
         if (host == null || host.trim().isEmpty()) {
-            throw new IllegalStateException("还没设置主机地址");
+            throw new IllegalStateException("尚未配置主机地址");
         }
         Socket socket = new Socket();
         try {
@@ -249,7 +249,7 @@ final class Probe {
                     new Protocol.JsonLineReader(socket.getInputStream());
             JSONObject hello = reader.read();
             if (hello == null) {
-                throw new IllegalStateException("主机没回 hello（对方不是奇迹串流电脑端？）");
+                throw new IllegalStateException("主机未返回握手响应（目标设备可能不是奇迹串流主机）");
             }
             if (Protocol.MSG_ERROR.equals(hello.optString("type"))) {
                 throw new IllegalStateException(
@@ -257,7 +257,7 @@ final class Probe {
             }
             if (!Protocol.MSG_HELLO.equals(hello.optString("type"))) {
                 throw new IllegalStateException(
-                        "对方不是奇迹串流电脑端（hello 类型不对：" + hello.optString("type") + "）");
+                        "对方不是奇迹串流计算机端（hello 类型不对：" + hello.optString("type") + "）");
             }
             return new Conn(socket, reader, socket.getOutputStream(), hello);
         } catch (Exception e) {

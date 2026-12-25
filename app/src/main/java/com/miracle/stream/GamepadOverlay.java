@@ -32,15 +32,15 @@ import java.util.Map;
  * 编辑模式：拖任意键改位置，松手即存 SharedPreferences（相对坐标，换分辨率不丢）；
  * 顶部「完成 / 恢复默认」在本层内绘制并处理点击。
  *
- * 皮肤三套（选择保存，每套各自保存拖拽布局，互不覆盖）：
+ * 样式三套（选择保存，每套各自保存拖拽布局，互不覆盖）：
  *   Xbox：ABXY（A下B右X左Y上）、LB/RB、LT/RT、View/Menu、非对称摇杆；
  *   PS：△○✕□（△上○右✕下□左）、L1/R1、L2/R2、Share/Options、对称双摇杆；
  *   Switch：ABXY 位置互换（A右B下X上Y左）、L/R、ZL/ZR、-/+、非对称摇杆。
- * 皮肤只改命名/配色/默认布局，按键位掩码不变（A 键永远发 BTN_A 等）。
+ * 样式只改命名/配色/默认布局，按键位掩码不变（A 键永远发 BTN_A 等）。
  *
- * 按游戏自动切布局：电脑端上报前台进程，手机记住每个游戏的皮肤与键位位置
- * （在该游戏里切皮肤/拖键位即记录），下次进该游戏自动切换；
- * 没记录的游戏用默认皮肤与默认布局，桌面/系统进程按默认处理。
+ * 按游戏自动切布局：计算机端上报前台进程，手机记住每个游戏的样式与键位位置
+ * （在该游戏里切样式/拖键位即记录），下次进该游戏自动切换；
+ * 没记录的游戏用默认样式与默认布局，桌面/系统进程按默认处理。
  *
  * 设置（prefs "gamepad"）：deadzone 摇杆死区（float，默认 0.12）、
  * vibrate 按键震动（bool，默认开）、swapAB A/B 位互换（bool，默认关）。
@@ -68,7 +68,7 @@ final class GamepadOverlay extends View {
     private static final String[] SKIN_KEYS = {"xbox", "ps", "switch"};
     private int skin = SKIN_XBOX;
 
-    // 外观设置（保存）：按钮颜色（0=跟随皮肤）、透明度 0.2..1、立体深度 0..1
+    // 外观设置（保存）：按钮颜色（0=跟随样式）、透明度 0.2..1、立体深度 0..1
     private String currentGame; // 当前前台游戏进程名（小写），null=默认档案
     private int btnColor;
     private float btnAlpha = 1f;
@@ -76,12 +76,12 @@ final class GamepadOverlay extends View {
 
     private static final class Control {
         final String id;
-        String label;           // 随皮肤变（ABXY/△○✕□/L1 等）
+        String label;           // 随样式变（ABXY/△○✕□/L1 等）
         final Kind kind;
         final int bit;          // BUTTON 用；TRIGGER/STICK 为 0
         final boolean leftSide; // TRIGGER/STICK 区分左右
-        float defX, defY;       // 当前皮肤默认相对位置（占宽/高比例）
-        int accent;             // 当前皮肤按下/标识色
+        float defX, defY;       // 当前样式默认相对位置（占宽/高比例）
+        int accent;             // 当前样式按下/标识色
         float x, y;             // 当前相对位置
         boolean pressed;
         float value;            // TRIGGER 模拟量
@@ -229,7 +229,7 @@ final class GamepadOverlay extends View {
     float btnAlpha() { return btnAlpha; }
     float btnDepth() { return btnDepth; }
 
-    /** 外观设置保存并立即生效。color=0 跟随皮肤配色。 */
+    /** 外观设置保存并立即生效。color=0 跟随样式配色。 */
     void setAppearance(int color, float alpha, float depth) {
         btnColor = color;
         btnAlpha = clamp(alpha, 0.2f, 1f);
@@ -240,7 +240,7 @@ final class GamepadOverlay extends View {
         invalidate();
     }
 
-    /** 实际标识色：用户选了颜色就用用户的，没选跟随皮肤。 */
+    /** 实际标识色：用户选了颜色就用用户的，没选跟随样式。 */
     private int accentOf(Control c) {
         return btnColor != 0 ? btnColor : c.accent;
     }
@@ -250,13 +250,13 @@ final class GamepadOverlay extends View {
         return Math.round(alpha * btnAlpha);
     }
 
-    /** 切皮肤：保存选择，换命名/配色/默认布局，载入该皮肤自己保存的拖拽位置。 */
+    /** 切样式：保存选择，换命名/配色/默认布局，载入该样式自己保存的拖拽位置。 */
     void setSkin(int newSkin) {
         if (newSkin < SKIN_XBOX || newSkin > SKIN_SWITCH || newSkin == skin) return;
-        saveLayout(); // 先存当前皮肤布局
+        saveLayout(); // 先存当前样式布局
         skin = newSkin;
         if (currentGame != null) {
-            // 在游戏里切皮肤 = 记住这个游戏用这套布局
+            // 在游戏里切样式 = 记住这个游戏用这套布局
             prefs.edit().putInt("game_skin_" + currentGame, skin).apply();
         } else {
             prefs.edit().putInt("skin", skin).apply();
@@ -289,7 +289,7 @@ final class GamepadOverlay extends View {
 
     /**
      * 前台游戏变化时调用。返回 true 表示布局发生了切换（界面可提示）。
-     * 有记录的游戏切到它记住的皮肤+键位位置；没记录/桌面用默认。
+     * 有记录的游戏切到它记住的样式+键位位置；没记录/桌面用默认。
      */
     boolean applyGameProfile(String process) {
         String game = isDesktopProcess(process) ? null
@@ -310,7 +310,7 @@ final class GamepadOverlay extends View {
         }
         skin = targetSkin;
         applySkinDefaults();
-        loadLayout(); // 游戏档案有自己的键位位置，没有则用该皮肤默认位置
+        loadLayout(); // 游戏档案有自己的键位位置，没有则用该样式默认位置
         resetState();
         invalidate();
         return true;
@@ -330,7 +330,7 @@ final class GamepadOverlay extends View {
         c.accent = accent;
     }
 
-    /** 三套皮肤的命名/配色/默认布局。坐标为相对比例。 */
+    /** 三套样式的命名/配色/默认布局。坐标为相对比例。 */
     private void applySkinDefaults() {
         int green = Color.rgb(46, 204, 113);
         switch (skin) {
@@ -691,9 +691,9 @@ final class GamepadOverlay extends View {
             paint.setColor(Color.WHITE);
             paint.setTextSize(h * 0.032f);
             paint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText(skinName() + " 皮肤"
+            canvas.drawText(skinName() + " 样式"
                     + (currentGame != null ? " · " + currentGame : "")
-                    + " · 拖动按键改位置，松手自动保存", w / 2f, h * 0.065f, paint);
+                    + " · 拖动按键调整位置，松开后自动保存", w / 2f, h * 0.065f, paint);
         }
 
         for (Control c : controls) {
