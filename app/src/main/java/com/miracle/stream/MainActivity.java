@@ -256,13 +256,20 @@ public class MainActivity extends Activity {
                 probe.serverInfo();
 
                 boolean paired = false;
-                try {
-                    setStatus("看看是不是已经配对过…", true);
-                    probe.appList();
+                if (probe.hasStoredServerCert()) {
+                    // 有已存主机证书就认已配对：applist 超时/失败是网络或主机忙问题，
+                    // 绝不误判未配对重走 PIN（真机日志实测的坑）。
+                    setStatus("已配对，正在拉应用列表…", true);
+                    try {
+                        probe.appList();
+                    } catch (Exception e) {
+                        throw new IllegalStateException("已配对，但拉应用列表失败（多半主机忙或网络问题，稍后重试，不要重新配对）: "
+                                + e.getMessage(), e);
+                    }
                     paired = true;
-                    appendLog("已配对，跳过 PIN");
-                } catch (Exception e) {
-                    appendLog("还没配对（" + e.getMessage() + "），走 PIN 配对");
+                    appendLog("已配对（本地有主机证书），跳过 PIN");
+                } else {
+                    appendLog("本地无主机证书，确定未配对，走 PIN 配对");
                 }
 
                 if (!paired) {

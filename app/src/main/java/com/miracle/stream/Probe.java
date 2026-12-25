@@ -5,6 +5,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -47,6 +48,11 @@ final class Probe {
         }
     }
 
+    /** 本地没有已存主机证书 = 确定未配对；与网络超时严格区分，超时绝不触发重新 PIN。 */
+    static final class NotPairedException extends Exception {
+        NotPairedException(String msg) { super(msg); }
+    }
+
     private final Logger logger;
     private final File dir;
     private final Certs identity;
@@ -81,6 +87,11 @@ final class Probe {
         logger.log("客户端身份就绪 uniqueid=" + uniqueId
                 + " 证书签名长度=" + Certs.signatureBytes(identity.certDer).length
                 + (serverCert != null ? " 已存主机证书" : " 无已存主机证书"));
+    }
+
+    /** 是否已有配对保存的主机证书。有则认已配对，applist 失败只报网络/主机问题。 */
+    boolean hasStoredServerCert() {
+        return serverCert != null;
     }
 
     // ---------- serverinfo ----------
@@ -206,7 +217,15 @@ final class Probe {
     // ---------- applist / launch / cancel（TLS） ----------
 
     void appList() throws Exception {
-        String body = httpGet("https://" + host + ":" + httpsPort + "/applist?" + baseParams(), true, 10000);
+        if (serverCert == null) throw new NotPairedException("尚未配对，没有钉住的主机证书");
+        if (serverState.endsWith("_SERVER_BUSY")) {
+            logger.log("提示: 主机忙(state=" + serverState + " currentgame=" + currentGame
+                    + ")，applist 生成可能较慢，已放宽读取超时并自动重试");
+        }
+        // 主机忙/首次枚举应用时 applist 可能远超10s（真机实测 pairchallenge秒通、applist 10s超时），
+        // 故连接10s/读取30s、最多3次。每次重试换新 uuid，避免主机按 uuid 去重挂起。
+        String body = httpGetRetry(() -> "https://" + host + ":" + httpsPort + "/applist?" + baseParams(),
+                true, 30000, 3, "applist");
         checkStatus(body, "applist");
         apps.clear();
         Matcher m = Pattern.compile("<App>(.*?)</App>", Pattern.DOTALL).matcher(body);
@@ -228,7 +247,8 @@ final class Probe {
                 | ((riIvHead[2] & 0xFF) << 8) | (riIvHead[3] & 0xFF);
         boolean busy = serverState.endsWith("_SERVER_BUSY") && !"0".equals(currentGame.trim());
         String verb = busy ? "resume" : "launch";
-        String url = "https://" + host + ":" + httpsPort + "/" + verb + "?" + baseParams()
+        logger.log("启动会话 " + verb + " appid=" + appId + " mode=2340x1080x60 rikeyid=" + riKeyId);
+        String body = httpGetRetry(() -> "https://" + host + ":" + httpsPort + "/" + verb + "?" + baseParams()
                 + "&appid=" + appId
                 + "&mode=2340x1080x60"
                 + "&additionalStates=1&sops=1"
@@ -237,9 +257,7 @@ final class Probe {
                 + "&localAudioPlayMode=0"
                 + "&surroundAudioInfo=196610"
                 + "&remoteControllersBitmap=0&gcmap=0&gcpersist=1"
-                + "&corever=1";
-        logger.log("启动会话 " + verb + " appid=" + appId + " mode=2340x1080x60 rikeyid=" + riKeyId);
-        String body = httpGet(url, true, 30000);
+                + "&corever=1", true, 30000, 2, verb);
         checkStatus(body, verb);
         logger.log("会话启动返回 sessionUrl0=" + tag(body, "sessionUrl0"));
         logger.log("gamesession=" + tag(body, "gamesession") + " resume=" + tag(body, "resume"));
@@ -247,7 +265,8 @@ final class Probe {
     }
 
     void cancel() throws Exception {
-        String body = httpGet("https://" + host + ":" + httpsPort + "/cancel?" + baseParams(), true, 10000);
+        String body = httpGetRetry(() -> "https://" + host + ":" + httpsPort + "/cancel?" + baseParams(),
+                true, 30000, 3, "cancel");
         checkStatus(body, "cancel");
         logger.log("已请求取消会话 cancel=" + tag(body, "cancel"));
     }
@@ -258,6 +277,30 @@ final class Probe {
         byte[] uuid = new byte[16];
         random.nextBytes(uuid);
         return "uniqueid=" + uniqueId + "&uuid=" + hex(uuid);
+    }
+
+    private interface UrlSupplier {
+        String get();
+    }
+
+    /** TLS 接口重试：仅对 IOException（超时/连接/TLS）重试，退避1s/2s；业务状态错误不重试。 */
+    private String httpGetRetry(UrlSupplier urlSupplier, boolean tls, int readTimeoutMs,
+                                int maxAttempts, String what) throws Exception {
+        Exception last = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                return httpGet(urlSupplier.get(), tls, readTimeoutMs);
+            } catch (IOException e) {
+                last = e;
+                logger.log(what + " 第" + attempt + "/" + maxAttempts + "次失败: " + e);
+                if (attempt < maxAttempts) {
+                    long waitMs = attempt * 1000L;
+                    logger.log(what + " " + waitMs + "ms 后重试（新连接、新uuid）");
+                    Thread.sleep(waitMs);
+                }
+            }
+        }
+        throw last;
     }
 
     private String httpGet(String url, boolean tls, int readTimeoutMs) throws Exception {
@@ -271,12 +314,47 @@ final class Probe {
         conn.setConnectTimeout(10000);
         conn.setReadTimeout(readTimeoutMs);
         conn.setRequestMethod("GET");
-        int code = conn.getResponseCode();
-        InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-        String body = in == null ? "" : readText(in);
-        logger.log("HTTP " + code + " 返回 " + body.length() + " 字节: " + shorten(body.replaceAll("\\s+", " ")));
-        conn.disconnect();
-        return body;
+        conn.setUseCaches(false);
+        // Sunshine/星核是轻量 HTTP 服务：禁用连接复用，避免复用 pairchallenge 的半关闭连接挂起；
+        // 明确 HTTP/1.1 语义与 Accept/User-Agent，与阶段5能通的请求保持一致并可对照日志。
+        conn.setRequestProperty("Connection", "close");
+        conn.setRequestProperty("Accept", "*/*");
+        conn.setRequestProperty("User-Agent", "MiracleStream/0.3-probe");
+        long startMs = System.currentTimeMillis();
+        try {
+            conn.connect();
+            if (tls) {
+                HttpsURLConnection https = (HttpsURLConnection) conn;
+                String cipher = "";
+                String peer = "";
+                try { cipher = https.getCipherSuite(); } catch (Exception ignored) { }
+                try {
+                    java.security.cert.Certificate[] certs = https.getServerCertificates();
+                    if (certs.length > 0 && certs[0] instanceof X509Certificate) {
+                        peer = ((X509Certificate) certs[0]).getSubjectX500Principal().getName();
+                    }
+                } catch (Exception ignored) { }
+                logger.log("TLS 连接 cipher=" + cipher + " peer=" + peer
+                        + " 耗时=" + (System.currentTimeMillis() - startMs) + "ms");
+            }
+            int code = conn.getResponseCode();
+            InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String body = in == null ? "" : readText(in);
+            logger.log("HTTP " + code + " 返回 " + body.length() + " 字节 耗时="
+                    + (System.currentTimeMillis() - startMs) + "ms: "
+                    + shorten(body.replaceAll("\\s+", " ")));
+            return body;
+        } catch (Exception e) {
+            logger.log("请求异常 耗时=" + (System.currentTimeMillis() - startMs) + "ms: " + e);
+            Throwable cause = e.getCause();
+            while (cause != null) {
+                logger.log("    原因链: " + cause);
+                cause = cause.getCause();
+            }
+            throw e;
+        } finally {
+            conn.disconnect();
+        }
     }
 
     private SSLContext sslContext() throws Exception {
