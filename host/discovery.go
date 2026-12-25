@@ -18,6 +18,7 @@ func (h *Host) discoveryPayload() []byte {
 		"version":      protocolVersion,
 		"name":         h.name,
 		"ips":          localIPv4s(),
+		"mac":          primaryMAC(),
 		"control_port": h.cfg.ControlPort,
 		"video_port":   h.cfg.VideoPort,
 		"audio_port":   h.cfg.AudioPort,
@@ -55,3 +56,22 @@ func (h *Host) discoveryLoop() {
 }
 
 var _ = fmt.Sprint
+
+// primaryMAC 返回首个 up 且非 loopback 网卡的 MAC（小写冒号格式），
+// 供手机端识别主机/唤醒等用途；没有可用网卡返回空字符串。
+func primaryMAC() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if len(ifc.HardwareAddr) == 0 {
+			continue
+		}
+		return ifc.HardwareAddr.String()
+	}
+	return ""
+}

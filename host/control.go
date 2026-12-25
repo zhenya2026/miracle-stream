@@ -283,6 +283,24 @@ func (c *connHandler) dispatch(msg map[string]any) bool {
 			}
 			c.send(map[string]any{"type": "ok", "message": "已下达" + name + "命令"})
 		}
+	case "display":
+		// 防窥息屏：{"type":"display","on":false} 关显示器，on=true 恢复。
+		// 只关显示器不影响串流捕获；非 Windows 明确报错。
+		on, ok := msg["on"].(bool)
+		if !ok {
+			c.sendErr("bad_command", "display 命令需要 on 布尔字段（true 恢复显示，false 息屏）")
+			break
+		}
+		if err := setDisplayPower(on); err != nil {
+			c.sendErr("display_failed", err.Error())
+		} else {
+			message := "电脑显示器已息屏（防窥）"
+			if on {
+				message = "电脑显示器已恢复"
+			}
+			c.send(map[string]any{"type": "ok", "on": on, "message": message})
+			log.Printf("%s 防窥息屏 on=%v", c.peer, on)
+		}
 	case "mic_start":
 		return c.mic(msg)
 	default:

@@ -258,7 +258,15 @@ final class GsProbe {
         }
     }
 
+    /** 旧签名兼容（MainActivity 现有调用）：默认 2340x1080。 */
     SessionParams launch(String appId, int fps) throws Exception {
+        return launch(appId, fps, 2340, 1080);
+    }
+
+    /** 带分辨率的 launch：mode=宽x高xfps（如 1950x900x60），宽高不合法回落 2340x1080。 */
+    SessionParams launch(String appId, int fps, int width, int height) throws Exception {
+        final int modeW = (width < 320 || width > 7680) ? 2340 : width;
+        final int modeH = (height < 320 || height > 7680) ? 1080 : height;
         byte[] riKey = new byte[16];
         byte[] riIvHead = new byte[4];
         random.nextBytes(riKey);
@@ -267,10 +275,11 @@ final class GsProbe {
                 | ((riIvHead[2] & 0xFF) << 8) | (riIvHead[3] & 0xFF);
         boolean busy = serverState.endsWith("_SERVER_BUSY") && !"0".equals(currentGame.trim());
         String verb = busy ? "resume" : "launch";
-        logger.log("启动会话 " + verb + " appid=" + appId + " mode=2340x1080x" + fps + " rikeyid=" + riKeyId);
+        logger.log("启动会话 " + verb + " appid=" + appId + " mode="
+                + modeW + "x" + modeH + "x" + fps + " rikeyid=" + riKeyId);
         String body = httpGetRetry(() -> "https://" + host + ":" + httpsPort + "/" + verb + "?" + baseParams()
                 + "&appid=" + appId
-                + "&mode=2340x1080x" + fps
+                + "&mode=" + modeW + "x" + modeH + "x" + fps
                 + "&additionalStates=1&sops=1"
                 + "&rikey=" + hex(riKey)
                 + "&rikeyid=" + riKeyId

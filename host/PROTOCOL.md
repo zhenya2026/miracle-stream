@@ -111,6 +111,10 @@
 {"type":"set_clipboard","text":"..."}   → {"type":"ok","message":"已写入电脑剪贴板"}
 {"type":"power","action":"shutdown"|"restart","delay_seconds":5}
                                         → {"type":"ok","message":"已下达关机命令"}
+{"type":"display","on":false}           → {"type":"ok","on":false,"message":"电脑显示器已息屏（防窥）"}
+                                        on=true 恢复显示。只关显示器，串流捕获照常；
+                                        电脑上动鼠标/键盘会唤醒显示器（系统行为）。
+                                        仅 Windows 支持，其余系统回 display_failed 错误。
 {"type":"mic_start","sample_rate":16000,"channels":1,"bits":16}
                                         → {"type":"mic_ready","message":"..."}
                                            之后二进制帧：4B 大端长度+PCM，长度0=结束
@@ -125,7 +129,8 @@
 
 - 手机广播或单播发 `MIRACLE_DISCOVER` → 电脑单播回 JSON：
   `{"magic":"MIRACLE_STREAM","version":1,"name":主机名,"ips":[...],
-    "control_port":47990,"video_port":47991,"audio_port":47992}`
+    "mac":"aa:bb:cc:dd:ee:ff","control_port":47990,"video_port":47991,"audio_port":47992}`
+  `mac` 为首个 up 非 loopback 网卡的 MAC（小写冒号格式），无可用网卡为空字符串。
 - 电脑每 3 秒向 255.255.255.255:47995 广播同一 JSON，手机被动监听亦可。
 
 ## 前台窗口上报（按游戏自动切手柄布局）

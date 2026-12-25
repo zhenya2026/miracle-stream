@@ -10,8 +10,8 @@ android {
         applicationId 'com.miracle.stream'
         minSdk 26
         targetSdk 34
-        versionCode 16
-        versionName '1.6-auto-layout'
+        versionCode 17
+        versionName '1.7-ui-align'
     }
 
     signingConfigs {

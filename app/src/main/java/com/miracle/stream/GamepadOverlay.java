@@ -41,6 +41,10 @@ import java.util.Map;
  * 按游戏自动切布局：电脑端上报前台进程，手机记住每个游戏的皮肤与键位位置
  * （在该游戏里切皮肤/拖键位即记录），下次进该游戏自动切换；
  * 没记录的游戏用默认皮肤与默认布局，桌面/系统进程按默认处理。
+ *
+ * 设置（prefs "gamepad"）：deadzone 摇杆死区（float，默认 0.12）、
+ * vibrate 按键震动（bool，默认开）、swapAB A/B 位互换（bool，默认关）。
+ * 构造时读取，菜单里改完调 reloadSettings() 立即生效。
  */
 final class GamepadOverlay extends View {
     interface Listener {
@@ -97,6 +101,9 @@ final class GamepadOverlay extends View {
         }
     }
 
+    private float deadzoneSetting = 0.12f;
+    private boolean vibrateSetting = true;
+    private boolean swapABSetting;
     private final List<Control> controls = new ArrayList<>();
     private final Map<Integer, Control> pointerMap = new HashMap<>(); // pointerId -> 控件
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -140,6 +147,7 @@ final class GamepadOverlay extends View {
         add("rstick", "R", Kind.STICK, 0, false, 0.70f, 0.84f);
         add("l3", "L3", Kind.BUTTON, BTN_L3, true, 0.265f, 0.92f);
         add("r3", "R3", Kind.BUTTON, BTN_R3, false, 0.805f, 0.92f);
+        loadSettings();
         btnColor = prefs.getInt("btnColor", 0);
         btnAlpha = clamp(prefs.getFloat("btnAlpha", 1f), 0.2f, 1f);
         btnDepth = clamp(prefs.getFloat("btnDepth", 0.5f), 0f, 1f);
@@ -158,6 +166,22 @@ final class GamepadOverlay extends View {
     void setListener(Listener listener) {
         this.listener = listener;
     }
+
+    /** 读 gamepad/deadzone、vibrate、swapAB（构造与菜单改设置后调用）。 */
+    void reloadSettings() {
+        loadSettings();
+        invalidate();
+    }
+
+    private void loadSettings() {
+        deadzoneSetting = clamp(prefs.getFloat("deadzone", 0.12f), 0f, 0.5f);
+        vibrateSetting = prefs.getBoolean("vibrate", true);
+        swapABSetting = prefs.getBoolean("swapAB", false);
+    }
+
+    float deadzoneValue() { return deadzoneSetting; }
+    boolean vibrateEnabled() { return vibrateSetting; }
+    boolean swapABEnabled() { return swapABSetting; }
 
     boolean isEditMode() {
         return editMode;
@@ -568,7 +592,7 @@ final class GamepadOverlay extends View {
                 }
                 c.knobX = dx;
                 c.knobY = dy;
-                c.pressed = len > 0.12f;
+                c.pressed = len > Math.max(0.05f, deadzoneSetting);
                 break;
             }
         }
@@ -582,6 +606,7 @@ final class GamepadOverlay extends View {
     }
 
     private void vibrate() {
+        if (!vibrateSetting) return;
         try {
             Vibrator v = (Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
             if (v != null && v.hasVibrator()) v.vibrate(12);
@@ -623,16 +648,25 @@ final class GamepadOverlay extends View {
                 }
             }
         }
+        if (swapABSetting) {
+            // A/B 位互换：按下 A 发 B、按下 B 发 A（其余位不变）
+            boolean a = (buttons & BTN_A) != 0;
+            boolean b = (buttons & BTN_B) != 0;
+            buttons &= ~(BTN_A | BTN_B);
+            if (a) buttons |= BTN_B;
+            if (b) buttons |= BTN_A;
+        }
         listener.onState(buttons, lx, ly, rx, ry, lt, rt);
         handler.removeCallbacks(repeatRunnable);
         if (!isNeutral()) handler.postDelayed(repeatRunnable, 100);
     }
 
-    /** 径向死区 0.12，死区外重映射到 0..1。 */
-    private static float[] deadzone(float x, float y) {
+    /** 径向死区（gamepad/deadzone，默认 0.12），死区外重映射到 0..1。 */
+    private float[] deadzone(float x, float y) {
         float len = (float) Math.hypot(x, y);
-        if (len <= 0.12f) return new float[]{0f, 0f};
-        float scaled = Math.min(1f, (len - 0.12f) / 0.88f);
+        float dz = deadzoneSetting;
+        if (len <= dz) return new float[]{0f, 0f};
+        float scaled = Math.min(1f, (len - dz) / (1f - dz));
         return new float[]{x / len * scaled, y / len * scaled};
     }
 

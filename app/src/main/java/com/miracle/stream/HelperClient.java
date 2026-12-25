@@ -24,7 +24,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * 电脑主机小助手功能客户端（文件互传 / 剪贴板 / 手机麦克风 / 远程关机），
+ * 电脑主机小助手功能客户端（文件互传 / 剪贴板 / 手机麦克风 / 远程关机 / 防窥息屏），
  * 与串流共用同一电脑端程序、同一 TCP 端口 47990、同一口令 HMAC 鉴权，
  * 协议见 host/PROTOCOL.md 与 Protocol.java。
  *
@@ -347,6 +347,20 @@ final class HelperClient {
         });
     }
 
+    /**
+     * 防窥息屏：on=false 关电脑显示器（串流画面照常），on=true 恢复显示。
+     * 独立连接发送（run 内部新开连接），不堵串流输入。
+     * 电脑端非 Windows 会明确报错，不假装成功。
+     */
+    void displayPower(boolean on, SimpleCallback cb) {
+        run("防窥息屏", cb, conn -> {
+            conn.sendJson("{\"type\":\"display\",\"on\":" + on + "}");
+            String resp = conn.readJsonChecked();
+            return strField(resp, "message",
+                    on ? "电脑显示器已恢复" : "电脑显示器已息屏（防窥）");
+        });
+    }
+
     /** action: "shutdown" / "restart"，默认延迟 5 秒（电脑上可取消）。 */
     void power(String action, SimpleCallback cb) {
         power(action, 5, cb);
@@ -540,6 +554,11 @@ final class HelperClient {
 
     void power(String action) {
         power(action, resultCallback("远程电源"));
+    }
+
+    /** 防窥息屏（界面适配）：结果经 Callback.onResult("防窥息屏",...) 回界面。 */
+    void displayPower(boolean on) {
+        displayPower(on, resultCallback("防窥息屏"));
     }
 
     /** 单声道 16 位 PCM 上行（界面录音固定单声道）。 */

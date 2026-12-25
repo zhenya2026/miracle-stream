@@ -202,6 +202,12 @@ final class HostScanner {
             if (!"MIRACLE_STREAM".equals(obj.optString("magic"))) return;
             String ip = packet.getAddress().getHostAddress();
             String name = obj.optString("name", "").trim();
+            // 记住 MAC，设备详情「远程开机」(Wake-on-LAN) 用
+            String mac = obj.optString("mac", "").trim();
+            if (!mac.isEmpty() && ip != null) {
+                context.getSharedPreferences("route", Context.MODE_PRIVATE)
+                        .edit().putString("mac_" + ip, mac).apply();
+            }
             report(ip, name.isEmpty() ? "电脑" : name, "UDP发现");
         } catch (Exception ignored) {
             // 不是主机回复，静默
