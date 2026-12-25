@@ -208,6 +208,7 @@ public class StreamActivity extends Activity {
     private long fedFrames;
     private long droppedNoBuffer;
     private long droppedPreCodec;
+    private long lastPreCodecLogMs;
     private long lastRenderedSnapshot;
     private long lastStatsMs;
 
