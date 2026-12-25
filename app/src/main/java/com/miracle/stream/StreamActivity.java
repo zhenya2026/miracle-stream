@@ -335,7 +335,7 @@ public class StreamActivity extends Activity {
         root.addView(gamepadOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 菜单面板：半透明圆角浮动面板（非全屏色块），分组排版；默认隐藏，4 秒无操作自动收起
+        // 菜单面板：半透明圆角浮动面板（非全屏色块），分组排版；默认隐藏，打开后不自动隐藏、手动收起
         menuPanel = new LinearLayout(this);
         menuPanel.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable menuBg = new GradientDrawable(
@@ -864,7 +864,7 @@ public class StreamActivity extends Activity {
         }
         if (remote) appendLog("远程直连主机 " + host + "（5G/外网）");
         if (clipboardAuto && !gsMode) startClipboardPoll(); // 星核无剪贴板通道，不轮询
-        pokeMenu(); // 菜单先显示，4 秒无操作自动隐藏
+        pokeMenu(); // 菜单先显示，不自动隐藏，手动收起
         surfaceView.setOnTouchListener(this::onStreamTouch);
 
         // 自研：配对口令 EXTRA_PAIRING_CODE 优先，旧 sessionUrl/已存口令兜底，没有口令鉴权必被拒。
@@ -1232,8 +1232,7 @@ public class StreamActivity extends Activity {
                         if (!firstRendered) {
                             firstRendered = true;
                             appendLog("首帧已渲染，画面输出正常");
-                            runOnUiThread(() -> handler.postDelayed(
-                                    () -> setMenuVisible(false), 2000));
+                            // 首帧后不自动收菜单，手动关闭
                         }
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         android.media.MediaFormat fmt = activeCodec.getOutputFormat();
@@ -2584,7 +2583,7 @@ public class StreamActivity extends Activity {
         runOnUiThread(() -> {
             updateChrome();
             handler.removeCallbacks(hideMenuRunnable);
-            if (visible) handler.postDelayed(hideMenuRunnable, 4000);
+            // 菜单不自动隐藏：打开后一直停留，手动点「收起」才关闭
         });
     }
 
@@ -2613,10 +2612,9 @@ public class StreamActivity extends Activity {
         }
     }
 
-    /** 菜单有操作就重置自动隐藏计时。 */
+    /** 菜单不自动隐藏（手动关闭），保留此方法兼容各按钮调用。 */
     private void pokeMenu() {
         handler.removeCallbacks(hideMenuRunnable);
-        handler.postDelayed(hideMenuRunnable, 4000);
     }
 
     private TextView menuGroupLabel(String s) {
