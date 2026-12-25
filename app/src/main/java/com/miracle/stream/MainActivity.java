@@ -34,6 +34,9 @@ public class MainActivity extends Activity {
     private ScrollView logScroll;
     private String pin;
     private volatile boolean busy;
+    private HostScanner scanner;
+    private Button scanButton;
+    private LinearLayout hostList;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -59,6 +62,15 @@ public class MainActivity extends Activity {
         ipInput.setInputType(InputType.TYPE_CLASS_TEXT);
         ipInput.setText(prefs.getString("ip", ""));
         root.addView(ipInput, matchWrap());
+
+        LinearLayout scanRow = row();
+        scanButton = button("扫描主机", v -> toggleScan());
+        scanRow.addView(scanButton);
+        root.addView(scanRow);
+
+        hostList = new LinearLayout(this);
+        hostList.setOrientation(LinearLayout.VERTICAL);
+        root.addView(hostList);
 
         pinView = new TextView(this);
         pinView.setTextSize(28);
@@ -119,6 +131,46 @@ public class MainActivity extends Activity {
                 appendLog("初始化失败: " + e);
             }
         });
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (scanner != null && scanner.isRunning()) {
+            scanner.stop();
+            appendLog("切后台，已停止扫描");
+        }
+    }
+
+    private void toggleScan() {
+        if (scanner != null && scanner.isRunning()) {
+            scanner.stop();
+            return;
+        }
+        hostList.removeAllViews();
+        scanButton.setText("停止扫描");
+        scanner = new HostScanner(this, this::appendLog, new HostScanner.Callback() {
+            @Override
+            public void onFound(String ip, String hostname, String source) {
+                runOnUiThread(() -> {
+                    Button item = new Button(MainActivity.this);
+                    item.setText(hostname + "  " + ip + "（" + source + "）");
+                    item.setOnClickListener(v -> {
+                        ipInput.setText(ip);
+                        getSharedPreferences("probe", MODE_PRIVATE).edit().putString("ip", ip).apply();
+                        appendLog("已选主机 " + hostname + " @ " + ip + "，接着点 1 查主机");
+                        Toast.makeText(MainActivity.this, "已填入 " + ip, Toast.LENGTH_SHORT).show();
+                    });
+                    hostList.addView(item, matchWrap());
+                });
+            }
+
+            @Override
+            public void onDone(int foundCount, boolean cancelled) {
+                runOnUiThread(() -> scanButton.setText("扫描主机"));
+            }
+        });
+        scanner.start();
     }
 
     private interface Task {
