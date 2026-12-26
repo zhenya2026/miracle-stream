@@ -175,6 +175,8 @@ public class StreamActivity extends Activity {
     private final Button[] modeButtons = new Button[3];
     private Button soundButton;
     private Button micButton;
+    private Button gamepadLockButton;
+    private boolean gamepadLocked = true;
     private Button clipboardButton;
     private boolean muted;
     // 电脑主机程序通道（文件/剪贴板/麦克风/关机），接口见 ensureHelper 处注释
@@ -750,9 +752,18 @@ public class StreamActivity extends Activity {
         devRowLock.addView(overlayButton("开启虚拟手柄", v -> {
             setInputMode(MODE_GAMEPAD); refreshMenuLabels(); setMenuVisible(false);
         }));
-        devRowLock.addView(overlayButton("手柄锁定：已开启", v ->
-            Toast.makeText(this, "手柄模式已锁定：点击按键外区域不会切换至键鼠模式；切回鼠标请在操作页选择鼠标指针",
-                    Toast.LENGTH_LONG).show()));
+        gamepadLocked = getSharedPreferences("stream", MODE_PRIVATE)
+                .getBoolean("gamepadLocked", true);
+        gamepadLockButton = overlayButton("", v -> {
+            gamepadLocked = !gamepadLocked;
+            getSharedPreferences("stream", MODE_PRIVATE).edit()
+                    .putBoolean("gamepadLocked", gamepadLocked).apply();
+            refreshMenuLabels(); pokeMenu();
+            Toast.makeText(this, gamepadLocked
+                    ? "手柄锁定已开启：点击按键外区域不会切换至键鼠模式"
+                    : "手柄锁定已关闭", Toast.LENGTH_SHORT).show();
+        });
+        devRowLock.addView(gamepadLockButton);
         equalizeRow(devRowLock);
         devPage.addView(devRowLock);
         devPage.addView(menuGroupLabel("键盘 / 鼠标 / 声音"));
@@ -1939,6 +1950,7 @@ public class StreamActivity extends Activity {
     // ---------- 输入模式 / 声音 ----------
 
     private void setInputMode(int mode) {
+        if (mode == MODE_GAMEPAD && keyboardOpen) setKeyboardOpen(false);
         if (mode != inputMode) cancelPointer();
         if (gamepadOverlay != null && inputMode == MODE_GAMEPAD && mode != MODE_GAMEPAD) {
             gamepadOverlay.setEditMode(false);
@@ -1996,6 +2008,10 @@ public class StreamActivity extends Activity {
         String mark = "";
         if (soundButton != null) soundButton.setText((muted ? " 声音:关" : " 声音:开") + mark);
         if (micButton != null) micButton.setText((micOn ? " 麦克风:开" : " 麦克风:关") + mark);
+        if (gamepadLockButton != null) {
+            gamepadLockButton.setText(gamepadLocked ? "手柄锁定：已开启" : "手柄锁定：已关闭");
+            setChipSelected(gamepadLockButton, gamepadLocked);
+        }
         if (clipboardButton != null) {
             clipboardButton.setText((clipboardAuto ? " 同步剪贴板:开" : " 同步剪贴板:关") + mark);
         }
@@ -2210,6 +2226,9 @@ public class StreamActivity extends Activity {
                 if ("隐私息屏".equals(action) && !ok) {
                     displayOff = !displayOff; // 电脑没执行，本地状态回滚不假装
                     refreshMenuLabels();
+                }
+                if ("麦克风".equals(action) && !ok && micOn) {
+                    stopMic(); // 主机未接通，本地录音状态回滚
                 }
                 Toast.makeText(StreamActivity.this,
                         (ok ? "" : "失败：") + message, Toast.LENGTH_SHORT).show();
@@ -3089,6 +3108,7 @@ public class StreamActivity extends Activity {
     }
 
     private void setKeyboardOpen(boolean open) {
+        if (open && inputMode == MODE_GAMEPAD) return; // 手柄模式不弹输入法
         if (open && viewOnly) {
             Toast.makeText(this, "观看模式下无法输入，请先退出观看模式",
                     Toast.LENGTH_SHORT).show();

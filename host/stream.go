@@ -173,9 +173,9 @@ func findFFmpeg(cfg Config) string {
 
 func encoderArgs(enc string, p StreamParams) []string {
 	br := fmt.Sprintf("%dk", p.BitrateKbps)
-	// VBV 只给约 2 帧：旧值半秒码率会让码控把帧摊进半秒缓冲，延迟大头。
-	// 2 帧足够关键帧突发（GOP 0.5s 关键帧频繁、单帧体积受 maxrate 约束）。
-	buf := fmt.Sprintf("%dk", max(120, p.BitrateKbps*2/max(1, p.FPS)))
+	// VBV 给约 8 帧：2 帧在游戏大画面变化时饿死关键帧，灰白马赛克崩坏
+	// （真机 45fps 丢24）；8 帧约 67ms@120fps，画质与延迟平衡。
+	buf := fmt.Sprintf("%dk", max(500, p.BitrateKbps*8/max(1, p.FPS)))
 	gop := fmt.Sprintf("%d", max(15, p.FPS/2))           // 0.5 秒一个自然关键帧，残影最长挂半秒
 	common := []string{"-b:v", br, "-maxrate", br, "-bufsize", buf,
 		"-g", gop, "-bf", "0", "-refs", "1", "-profile:v", "high"}
@@ -185,8 +185,8 @@ func encoderArgs(enc string, p StreamParams) []string {
 			"-rc", "cbr", "-zerolatency", "1", "-rc-lookahead", "0",
 			"-delay", "0", "-spatial-aq", "0", "-temporal-aq", "0"}, common...)
 	case "h264_amf": // A 卡（用户 9060XT）
-		return append([]string{"-c:v", enc, "-usage", "ultralowlatency",
-			"-quality", "speed", "-rc", "cbr", "-preanalysis", "0",
+		return append([]string{"-c:v", enc, "-usage", "lowlatency",
+			"-quality", "balanced", "-rc", "cbr", "-preanalysis", "0",
 			"-preencode", "0", "-latency", "1"}, common...)
 	case "h264_qsv": // Intel 核显
 		return append([]string{"-c:v", enc, "-preset", "veryfast",
@@ -855,7 +855,7 @@ func (s *StreamManager) pumpH264(r io.Reader) {
 		if idleTimer != nil {
 			idleTimer.Stop()
 		}
-		idleTimer = time.NewTimer(2 * time.Millisecond)
+		idleTimer = time.NewTimer(10 * time.Millisecond)
 		idleC = idleTimer.C
 	}
 	for {

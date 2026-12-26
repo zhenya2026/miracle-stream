@@ -389,7 +389,7 @@ final class HelperClient {
                     if (micActive) throw new IOException("麦克风已在上行中");
                 }
                 Conn conn = connect();
-                conn.socket.setSoTimeout(IO_TIMEOUT_MS);
+                conn.socket.setSoTimeout(10000); // 麦克风快速失败，不挂30秒Read timed out
                 conn.sendJson("{\"type\":\"mic_start\",\"sample_rate\":" + sampleRate
                         + ",\"channels\":" + channels + ",\"bits\":16}");
                 String resp = conn.readJsonChecked();
@@ -599,6 +599,9 @@ final class HelperClient {
     }
 
     private static String friendly(Exception e) {
+        if (e instanceof java.net.SocketTimeoutException) {
+            return "计算机主机无响应（超时），请确认电脑端主机已更新到最新版并在运行";
+        }
         String m = e.getMessage();
         if (m == null || m.isEmpty()) m = e.getClass().getSimpleName();
         return m;
