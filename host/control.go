@@ -495,7 +495,14 @@ func (c *connHandler) mic(msg map[string]any) bool {
 	sampleRate := int(numOr(msg, "sample_rate", 16000))
 	channels := int(numOr(msg, "channels", 1))
 	bits := int(numOr(msg, "bits", 16))
-	sink, note, err := openMicSink(c.h.cfg, sampleRate, channels, bits)
+	type micOpen struct { sink micSink; note string; err error }
+	openCh := make(chan micOpen, 1)
+	go func() { sk, nt, er := openMicSink(c.h.cfg, sampleRate, channels, bits); openCh <- micOpen{sk, nt, er} }()
+	var sink micSink; var note string; var err error
+	select {
+	case r := <-openCh: sink, note, err = r.sink, r.note, r.err
+	case <-time.After(3 * time.Second): err = fmt.Errorf("打开虚拟声卡超时：请确认已安装 VB-CABLE 并重启电脑主机程序")
+	}
 	if err != nil {
 		c.sendErr("mic_unavailable", err.Error())
 		log.Printf("%s 麦克风上行被拒绝：%v", c.peer, err)

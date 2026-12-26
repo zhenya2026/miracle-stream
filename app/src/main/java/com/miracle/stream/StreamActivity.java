@@ -94,7 +94,7 @@ public class StreamActivity extends Activity {
     static final int MODE_GAMEPAD = 2;
     private static final int REQ_PICK_FILE = 41;
     private static final int REQ_MIC_PERMISSION = 42;
-    private static final int MIC_SAMPLE_RATE = 16000; // PCM16 单声道，20ms=640字节/帧
+    private static final int MIC_SAMPLE_RATE = 48000; // PCM16 单声道，VB-CABLE原生采样率，20ms=1920字节/帧
     private static final long MAX_SEND_FILE_BYTES = 32L * 1024 * 1024;
 
     // 本次串流分辨率（实例字段）：intent extra 优先，其次 prefs stream/width,height，默认 2340x1080
@@ -2294,8 +2294,8 @@ public class StreamActivity extends Activity {
                     .getString("ip", "").trim();
             if (HelperClient.looksLan(probeIp)) lanHost = probeIp;
         }
-        if (!lanHost.isEmpty()) candidates.add(lanHost);
-        if (!host.isEmpty() && !candidates.contains(host)) candidates.add(host);
+        if (!host.isEmpty()) candidates.add(host); // 当前串流主机优先，麦克风/文件不再先等旧地址超时
+        if (!lanHost.isEmpty() && !candidates.contains(lanHost)) candidates.add(lanHost);
         String remoteHost = getSharedPreferences("remote", MODE_PRIVATE)
                 .getString("host", "").trim();
         if (!remoteHost.isEmpty() && !candidates.contains(remoteHost)) {
@@ -2872,7 +2872,7 @@ public class StreamActivity extends Activity {
         if (!ensureHelper()) return;
         int minBuf = AudioRecord.getMinBufferSize(MIC_SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf, 640 * 4);
+        int bufSize = Math.max(minBuf, 1920 * 4);
         try {
             audioRecord = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                     MIC_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
@@ -2894,7 +2894,7 @@ public class StreamActivity extends Activity {
         appendLog("麦克风已开启 " + MIC_SAMPLE_RATE + "Hz PCM 上行（建议佩戴耳机以避免回声）");
         Toast.makeText(this, "麦克风已开启，建议佩戴耳机", Toast.LENGTH_SHORT).show();
         micThread = new Thread(() -> {
-            byte[] buf = new byte[640]; // 20ms
+            byte[] buf = new byte[1920]; // 20ms@48k
             while (micOn && audioRecord != null) {
                 int n = audioRecord.read(buf, 0, buf.length);
                 if (n > 0 && helper != null) {
