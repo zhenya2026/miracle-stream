@@ -102,7 +102,7 @@ final class VideoReceiver {
         } catch (Exception ignored) {
             // 个别机型不让调大，忽略
         }
-        socket.setSoTimeout(15); // 短超时驱动 NACK/有序交付定时检查
+        socket.setSoTimeout(5); // 短超时驱动 NACK/有序交付定时检查（5ms 降丢包恢复延迟）
         running = true;
         recvThread = new Thread(this::recvLoop, "video-recv");
         recvThread.setDaemon(true);
@@ -451,15 +451,15 @@ final class VideoReceiver {
         }
     }
 
-    /** 给不完整帧发 NACK 请求重传缺片：见更新帧即发，40ms 重发，最多 5 次。 */
+    /** 给不完整帧发 NACK 请求重传缺片：4ms 首发，12ms 重发，最多 5 次。 */
     private void nackDueFrames() {
         if (hostAddr == null || sessionId == 0 || pending.isEmpty()) return;
         long now = System.currentTimeMillis();
         for (FrameAsm f : pending.values()) {
             if (f.received >= f.frags.length || f.nackCount >= 5) continue;
             if (haveDelivered && frameDiff(f.frameId, lastDeliveredFrame) <= 0) continue;
-            // 首帧组装中先等分片自然到齐（同帧分片间隔极短），8ms 后仍缺就要
-            long dueAfter = f.nackCount == 0 ? 8 : 25;
+            // 首帧组装中先等分片自然到齐（同帧分片间隔极短），4ms 后仍缺就要
+            long dueAfter = f.nackCount == 0 ? 4 : 12;
             long base = f.nackCount == 0 ? f.firstSeenMs : f.lastNackMs;
             if (now - base < dueAfter) continue;
             sendNack(f);

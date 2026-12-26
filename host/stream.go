@@ -173,20 +173,24 @@ func findFFmpeg(cfg Config) string {
 
 func encoderArgs(enc string, p StreamParams) []string {
 	br := fmt.Sprintf("%dk", p.BitrateKbps)
-	buf := fmt.Sprintf("%dk", max(250, p.BitrateKbps/2)) // VBV 给足半秒，打开窗口大画面变化时关键帧/大 P 帧不被饿出拖影
+	// VBV 只给约 2 帧：旧值半秒码率会让码控把帧摊进半秒缓冲，延迟大头。
+	// 2 帧足够关键帧突发（GOP 0.5s 关键帧频繁、单帧体积受 maxrate 约束）。
+	buf := fmt.Sprintf("%dk", max(120, p.BitrateKbps*2/max(1, p.FPS)))
 	gop := fmt.Sprintf("%d", max(15, p.FPS/2))           // 0.5 秒一个自然关键帧，残影最长挂半秒
 	common := []string{"-b:v", br, "-maxrate", br, "-bufsize", buf,
 		"-g", gop, "-bf", "0", "-refs", "1", "-profile:v", "high"}
 	switch enc {
 	case "h264_nvenc": // N 卡
 		return append([]string{"-c:v", enc, "-preset", "p1", "-tune", "ull",
-			"-rc", "cbr", "-zerolatency", "1"}, common...)
+			"-rc", "cbr", "-zerolatency", "1", "-rc-lookahead", "0",
+			"-delay", "0", "-spatial-aq", "0", "-temporal-aq", "0"}, common...)
 	case "h264_amf": // A 卡（用户 9060XT）
-		return append([]string{"-c:v", enc, "-usage", "lowlatency",
-			"-quality", "speed", "-rc", "cbr"}, common...)
+		return append([]string{"-c:v", enc, "-usage", "ultralowlatency",
+			"-quality", "speed", "-rc", "cbr", "-preanalysis", "0",
+			"-preencode", "0", "-latency", "1"}, common...)
 	case "h264_qsv": // Intel 核显
 		return append([]string{"-c:v", enc, "-preset", "veryfast",
-			"-async_depth", "1"}, common...)
+			"-async_depth", "1", "-look_ahead", "0", "-low_power", "1"}, common...)
 	default: // libx264 软件兜底
 		return append([]string{"-c:v", "libx264", "-preset", "ultrafast",
 			"-tune", "zerolatency"}, common...)
@@ -256,7 +260,7 @@ func tail(s string, n int) string {
 }
 
 func captureArgs(capture string, p StreamParams) ([]string, string) {
-	scale := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,format=nv12", p.Width, p.Height, p.Width, p.Height)
+	scale := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,format=nv12", p.Width, p.Height, p.Width, p.Height)
 	switch capture {
 	case "testsrc":
 		return []string{"-re", "-f", "lavfi", "-i",
@@ -431,9 +435,11 @@ func (s *StreamManager) runVideoOnce(ctx context.Context, ffmpeg, enc, capture s
 		"-fflags", "nobuffer", "-flags", "low_delay"}
 	capArgs, _ := captureArgs(capture, p)
 	args = append(args, capArgs...)
-	args = append(args, "-r", fmt.Sprint(p.FPS), "-an")
+		// 不用 -r 做 CFR 帧率转换（vsync 会攒帧等调度）：抓屏端已按 FPS 出帧，
+	// passthrough 抓到一帧编码一帧；flush_packets 让每帧立即进管道。
+	args = append(args, "-fps_mode", "passthrough", "-an")
 	args = append(args, encoderArgs(enc, p)...)
-	args = append(args, "-f", "h264", "pipe:1")
+	args = append(args, "-flush_packets", "1", "-f", "h264", "pipe:1")
 	cmd := hiddenCommandContext(ctx, ffmpeg, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -653,20 +659,20 @@ func (s *StreamManager) sendVideo(flags byte, frameID, tsMs uint32, au []byte) {
 	// Pacing：整帧分片瞬间突发会冲爆 WiFi/手机接收缓冲导致随机丢片。
 	// 按码率*1.25 的速率匀速发包（每 4 包校准一次时钟），单帧最多摊开
 	// 约一帧间隔；落后超过 20ms 直接重置节奏，不累积延迟。
-	rate := float64(bitrateKbps) * 1000 / 8 * 2.5 // 字节/秒
+	rate := float64(bitrateKbps) * 1000 / 8 * 4 // 字节/秒：4 倍码率摊开，整帧约 1/4 帧间隔发完
 	if rate < 200_000 {
 		rate = 200_000
 	}
 	pkts := buildVideoPackets(session, flags, frameID, tsMs, au, maxFrag)
 	s.cachePackets(frameID, pkts)
 	for i, pkt := range pkts {
-		if i > 0 && i%4 == 0 {
+		if i > 0 && i%8 == 0 {
 			s.mu.Lock()
 			next := s.paceNext
 			s.mu.Unlock()
 			if wait := time.Until(next); wait > 0 {
-				if wait > 8*time.Millisecond {
-					wait = 8 * time.Millisecond
+				if wait > 4*time.Millisecond {
+					wait = 4 * time.Millisecond
 				}
 				time.Sleep(wait)
 			}
@@ -773,9 +779,30 @@ func buildAudioPacket(session, seq, tsSamples uint32, opus []byte, durationSampl
 // ---- H264 AnnexB -> AU ----
 
 func (s *StreamManager) pumpH264(r io.Reader) {
-	reader := bufio.NewReaderSize(r, 256*1024)
+	// 读管道放独立 goroutine：AnnexB 最后一个 NAL 要等下一帧起始码才能
+	// 切出，旧逻辑整帧因此晚一帧（60fps=16.7ms）才发出。编码器写完
+	// 一帧会停等下一次抓屏，管道空闲 2ms 即认定本帧写完，立即把
+	// 残余 NAL 并入 AU 发出，不再等下一帧。
+	type chunkMsg struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan chunkMsg, 8)
+	go func() {
+		reader := bufio.NewReaderSize(r, 256*1024)
+		for {
+			chunk := make([]byte, 64*1024)
+			n, err := reader.Read(chunk)
+			if n > 0 {
+				ch <- chunkMsg{data: chunk[:n]}
+			}
+			if err != nil {
+				ch <- chunkMsg{err: err}
+				return
+			}
+		}
+	}()
 	var buf []byte
-	chunk := make([]byte, 64*1024)
 	var au bytes.Buffer
 	auHasSlice, auKey, auConfig := false, false, false
 	flush := func() {
@@ -797,44 +824,91 @@ func (s *StreamManager) pumpH264(r io.Reader) {
 		au.Reset()
 		auHasSlice, auKey, auConfig = false, false, false
 	}
-	for {
-		n, err := reader.Read(chunk)
-		if n > 0 {
-			buf = append(buf, chunk[:n]...)
-			for {
-				nal, rest, ok := extractNAL(buf)
-				if !ok {
-					break
-				}
-				buf = rest
-				if len(nal) == 0 {
-					continue
-				}
+	// idleFlush 管道空闲时把 buf 里未切出的最后一个 NAL 并入 AU 发出。
+	idleFlush := func() {
+		if !auHasSlice && au.Len() == 0 {
+			return
+		}
+		if start, startLen := findStartCode(buf, 0); start >= 0 {
+			nal := buf[start+startLen:]
+			for len(nal) > 0 && nal[len(nal)-1] == 0 {
+				nal = nal[:len(nal)-1]
+			}
+			if len(nal) > 0 {
 				nalType := nal[0] & 0x1F
-				isSlice := nalType == 1 || nalType == 5
-				if auHasSlice && (nalType == 9 || nalType == 7 ||
-					(isSlice && firstMBInSlice(nal) == 0)) {
-					flush()
-				}
-				au.Write([]byte{0, 0, 0, 1})
-				au.Write(nal)
-				if isSlice {
-					auHasSlice = true
-				}
 				if nalType == 5 {
 					auKey = true
 				}
 				if nalType == 7 || nalType == 8 {
 					auConfig = true
 				}
-			}
-			if len(buf) > 8<<20 {
-				buf = buf[:0]
+				au.Write([]byte{0, 0, 0, 1})
+				au.Write(nal)
 			}
 		}
-		if err != nil {
-			flush()
-			return
+		buf = buf[:0]
+		flush()
+	}
+	var idleTimer *time.Timer
+	var idleC <-chan time.Time
+	armIdle := func() {
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+		idleTimer = time.NewTimer(2 * time.Millisecond)
+		idleC = idleTimer.C
+	}
+	for {
+		select {
+		case <-idleC:
+			idleC = nil
+			idleFlush()
+		case msg := <-ch:
+			if idleTimer != nil {
+				idleTimer.Stop()
+				idleC = nil
+			}
+			if len(msg.data) > 0 {
+				buf = append(buf, msg.data...)
+				for {
+					nal, rest, ok := extractNAL(buf)
+					if !ok {
+						break
+					}
+					buf = rest
+					if len(nal) == 0 {
+						continue
+					}
+					nalType := nal[0] & 0x1F
+					isSlice := nalType == 1 || nalType == 5
+					if auHasSlice && (nalType == 9 || nalType == 7 ||
+						(isSlice && firstMBInSlice(nal) == 0)) {
+						flush()
+					}
+					au.Write([]byte{0, 0, 0, 1})
+					au.Write(nal)
+					if isSlice {
+						auHasSlice = true
+					}
+					if nalType == 5 {
+						auKey = true
+					}
+					if nalType == 7 || nalType == 8 {
+						auConfig = true
+					}
+				}
+				if len(buf) > 8<<20 {
+					buf = buf[:0]
+				}
+				if auHasSlice || au.Len() > 0 {
+					armIdle()
+				}
+			}
+			if msg.err != nil {
+				idleFlush()
+				flush()
+				return
+			}
 		}
 	}
 }

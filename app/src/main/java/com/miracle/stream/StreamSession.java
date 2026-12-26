@@ -34,8 +34,8 @@ final class StreamSession implements StreamControl {
         void onControlMessage(JSONObject msg);
     }
 
-    private static final long MOUSE_FLUSH_MS = 8;   // 相对移动合并 ≈60Hz
-    private static final long GAMEPAD_FLUSH_MS = 20; // 手柄合并 50Hz
+    private static final long MOUSE_FLUSH_MS = 4;   // 相对移动合并 ≈120Hz，降输入延迟
+    private static final long GAMEPAD_FLUSH_MS = 8;  // 手柄合并 125Hz
     private static final long GAMEPAD_KEEPALIVE_MS = 1000;
     private static final long PING_INTERVAL_MS = 5000;
 
@@ -390,7 +390,7 @@ final class StreamSession implements StreamControl {
     private void tickLoop() {
         while (running && !stopped) {
             try {
-                Thread.sleep(5);
+                Thread.sleep(2);
             } catch (InterruptedException e) {
                 break;
             }

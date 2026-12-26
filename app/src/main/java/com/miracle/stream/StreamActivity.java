@@ -237,6 +237,18 @@ public class StreamActivity extends Activity {
         super.onCreate(savedInstanceState);
         LanNetwork.init(this); // 局域网串流绕过 VPN 走 WiFi 物理网络
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // 请求屏幕最高刷新率：默认可能停在 60Hz，120 帧串流被 vsync 砍半加延迟
+        try {
+            android.view.Display d = getWindowManager().getDefaultDisplay();
+            float maxHz = d.getRefreshRate();
+            for (android.view.Display.Mode m : d.getSupportedModes()) {
+                maxHz = Math.max(maxHz, m.getRefreshRate());
+            }
+            WindowManager.LayoutParams wlp = getWindow().getAttributes();
+            wlp.preferredRefreshRate = maxHz;
+            getWindow().setAttributes(wlp);
+        } catch (Exception ignored) {
+        }
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             lp.layoutInDisplayCutoutMode =
@@ -1531,6 +1543,7 @@ public class StreamActivity extends Activity {
             }
         }, "codec-output");
         outputThread.setDaemon(true);
+        outputThread.setPriority(Thread.MAX_PRIORITY); // 解码出图不排队
         outputThread.start();
     }
 
