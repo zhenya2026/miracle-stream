@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="night" x2="0.8" y2="1">
+      <stop stop-color="#1a3954"/><stop offset="1" stop-color="#091528"/>
+    </linearGradient>
+    <linearGradient id="beam" x2="1" y2="0.65">
+      <stop stop-color="#60efca"/><stop offset="1" stop-color="#46baff"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="url(#night)"/>
+  <path d="M177 57H64a23 23 0 0 0-23 23v78a23 23 0 0 0 23 23h128a23 23 0 0 0 23-23v-51M97 211h62" fill="none" stroke="url(#beam)" stroke-linecap="round" stroke-width="17"/>
+  <path d="M108 93q0-9 8-5l48 26q8 5 0 10l-48 26q-8 4-8-5Z" fill="#f1ffff"/>
+  <path d="M212 31q3 21 25 26-22 4-25 26-4-22-25-26 21-5 25-26" fill="#ffce73"/>
+</svg>

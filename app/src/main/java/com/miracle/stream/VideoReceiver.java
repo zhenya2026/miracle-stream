@@ -18,7 +18,7 @@ import java.util.Map;
  * 流程：绑本地端口收包 → 协商拿到 session_id 后周期发 ping 包，电脑把视频回送到
  * ping 源地址。组帧：按 frame_id 收集 frag_index 分片，齐了拼成一整帧 AnnexB
  * 上交解码器；不完整帧（丢片）超时/被更新帧超越时丢弃计数并通知上层请求 IDR。
- * 不做 FEC：局域网丢包靠 IDR 恢复，简单可靠。
+ * 优先用 FEC 和 NACK 恢复。只在实际跨过缺失帧时统计一次。
  */
 final class VideoReceiver {
     interface Callback {
@@ -267,6 +267,7 @@ final class VideoReceiver {
             return; // 迟到分片（该帧已交付或更旧）
         }
 
+        if (ready.containsKey(frameId)) return; // 等前序帧时忽略晚到的校验包
         FrameAsm frame = pending.get(frameId);
         if (frame == null) {
             frame = new FrameAsm(frameId, fragCount);
@@ -359,7 +360,6 @@ final class VideoReceiver {
         while (it.hasNext()) {
             Map.Entry<Long, FrameAsm> e = it.next();
             if (frameDiff(e.getKey(), frameId) < 0) {
-                framesDropped++;
                 logDrop("弃不完整帧 frame=" + e.getKey() + " 分片 "
                         + e.getValue().received + "/" + e.getValue().frags.length);
                 it.remove();
@@ -376,7 +376,6 @@ final class VideoReceiver {
         }
         for (Long id : stale) {
             pending.remove(id);
-            framesDropped++;
             logDrop("弃超时不完整帧 frame=" + id);
             callback.onLoss();
         }

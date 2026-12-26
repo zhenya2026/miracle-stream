@@ -55,19 +55,23 @@ var gamepadFallbackMap = map[int]int{
 type InputInjector struct {
 	h *Host
 
-	mu          sync.Mutex
-	pressedKeys map[int]bool
-	keyMods     map[int]int
-	mouseDown   map[string]bool
-	prevButtons int
-	prevStick   map[string]bool // 左摇杆方向键状态（W/A/S/D）
-	vigem       *vigemPad       // nil = 走键鼠映射
-	vigemTried  bool
+	mu             sync.Mutex
+	pressedKeys    map[int]bool
+	keyMods        map[int]int
+	mouseDown      map[string]bool
+	prevButtons    int
+	triggerDown    map[string]bool
+	stickX, stickY int
+	stickTimer     *time.Timer
+	stickExpiry    time.Time
+	prevStick      map[string]bool // 左摇杆方向键状态（W/A/S/D）
+	vigem          *vigemPad       // nil = 走键鼠映射
+	vigemTried     bool
 }
 
 func NewInputInjector(h *Host) *InputInjector {
 	return &InputInjector{h: h, pressedKeys: map[int]bool{}, keyMods: map[int]int{},
-		mouseDown: map[string]bool{}, prevStick: map[string]bool{}}
+		mouseDown: map[string]bool{}, triggerDown: map[string]bool{}, prevStick: map[string]bool{}}
 }
 
 func (in *InputInjector) ensureViGEm() {
@@ -123,8 +127,7 @@ func (in *InputInjector) Handle(msg map[string]any) {
 	case "mouse_button":
 		button := mouseButtonName(msg)
 		down, _ := msg["down"].(bool)
-		in.mouseDown[button] = down
-		injectMouseButton(button, down)
+		in.setButton(in.mouseDown, button, down)
 	case "mouse_scroll", "mouse_wheel":
 		amount := int(numOr(msg, "amount", numOr(msg, "delta", 0)))
 		injectMouseWheel(amount)
@@ -246,20 +249,40 @@ func (in *InputInjector) handleGamepad(msg map[string]any) {
 		}
 	}
 	in.prevStick = stick
+	in.stickX, in.stickY = 0, 0
 	if abs(rx) > dead || abs(ry) > dead {
-		injectMouseMoveRel(rx/4000, -ry/4000)
+		in.stickX, in.stickY = rx/4000, -ry/4000
+		in.stickExpiry = time.Now().Add(1500 * time.Millisecond)
+		if in.stickTimer == nil {
+			in.moveStickLocked()
+		}
 	}
-	rtDown := rt > 128
-	if rtDown != in.mouseDown["left"] {
-		in.mouseDown["left"] = rtDown
-		injectMouseButton("left", rtDown)
-	}
-	ltDown := lt > 128
-	if ltDown != in.mouseDown["right"] {
-		in.mouseDown["right"] = ltDown
-		injectMouseButton("right", ltDown)
-	}
+	in.setButton(in.triggerDown, "left", rt > 128)
+	in.setButton(in.triggerDown, "right", lt > 128)
 	in.prevButtons = buttons
+}
+
+func (in *InputInjector) setButton(source map[string]bool, key string, down bool) {
+	before := in.mouseDown[key] || in.triggerDown[key]
+	source[key] = down
+	if after := in.mouseDown[key] || in.triggerDown[key]; before != after {
+		injectMouseButton(key, after)
+	}
+}
+
+// A held analog stick describes velocity, not a single mouse displacement.
+// The phone sends changes and a 1 s heartbeat. Stop if that heartbeat is lost.
+func (in *InputInjector) moveStickLocked() {
+	if (in.stickX == 0 && in.stickY == 0) || time.Now().After(in.stickExpiry) {
+		in.stickTimer = nil
+		return
+	}
+	injectMouseMoveRel(in.stickX, in.stickY)
+	in.stickTimer = time.AfterFunc(16*time.Millisecond, func() {
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		in.moveStickLocked()
+	})
 }
 
 func abs(v int) int {
@@ -280,6 +303,13 @@ func (in *InputInjector) ReleaseAll() {
 	}
 	in.pressedKeys = map[int]bool{}
 	in.keyMods = map[int]int{}
+	in.stickX, in.stickY = 0, 0
+	for key, down := range in.triggerDown {
+		if down {
+			in.mouseDown[key] = true
+		}
+	}
+	in.triggerDown = map[string]bool{}
 	for button, down := range in.mouseDown {
 		if down {
 			injectMouseButton(button, false)

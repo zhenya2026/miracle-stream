@@ -277,6 +277,16 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	return r
 }
 
+// rsrc assigns the DPI manifest ID 1 and the first icon group ID 2.
+func applicationIcon() uintptr {
+	module, _, _ := procGetModuleHandleW.Call(0)
+	icon, _, _ := procLoadIconW.Call(module, 2)
+	if icon == 0 {
+		icon, _, _ = procLoadIconW.Call(0, 32512)
+	}
+	return icon
+}
+
 // notifyIconData 按 NOTIFYICONDATAW 布局手工填充（amd64 偏移）。
 func notifyIconData(hwnd uintptr, tip string) []byte {
 	buf := make([]byte, 976)
@@ -291,13 +301,13 @@ func notifyIconData(hwnd uintptr, tip string) []byte {
 			buf[off+i] = byte(v >> (8 * i))
 		}
 	}
-	put32(0, 976)                              // cbSize
-	putPtr(8, hwnd)                            // hWnd
-	put32(16, 1)                               // uID
-	put32(20, nifMessage|nifIcon|nifTip)       // uFlags
-	put32(24, wmAppTray)                       // uCallbackMessage
-	icon, _, _ := procLoadIconW.Call(0, 32512) // IDI_APPLICATION
-	putPtr(32, icon)                           // hIcon
+	put32(0, 976)                        // cbSize
+	putPtr(8, hwnd)                      // hWnd
+	put32(16, 1)                         // uID
+	put32(20, nifMessage|nifIcon|nifTip) // uFlags
+	put32(24, wmAppTray)                 // uCallbackMessage
+	icon := applicationIcon()
+	putPtr(32, icon) // hIcon
 	// szTip 偏移 40，128 个 wchar
 	units := syscall.StringToUTF16(tip)
 	for i, u := range units {
@@ -343,6 +353,8 @@ func runTray(h *Host) {
 	put32(0, 80)
 	putPtr(8, syscall.NewCallback(trayWndProc))
 	putPtr(24, hInstance)
+	putPtr(32, applicationIcon())
+	putPtr(72, applicationIcon())
 	putPtr(64, uintptr(unsafe.Pointer(className)))
 	if r, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc[0]))); r == 0 {
 		log.Printf("托盘窗口类注册失败（%v），退化为无托盘常驻", err)

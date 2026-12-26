@@ -331,32 +331,9 @@ final class Probe {
     }
 
     /** host 可带端口 host:port（公网直连改端口时用），与 StreamSession 一致。 */
-    private String hostOnly() {
-        String h = host == null ? "" : host.trim();
-        int colon = h.lastIndexOf(':');
-        if (colon > 0 && h.indexOf(':') == colon) {
-            try {
-                Integer.parseInt(h.substring(colon + 1));
-                return h.substring(0, colon);
-            } catch (NumberFormatException ignored) {
-                // 不是端口，当完整主机名用
-            }
-        }
-        return h;
-    }
+    private String hostOnly() { return new ControlEndpoint(host).host; }
 
-    private int controlPort() {
-        String h = host == null ? "" : host.trim();
-        int colon = h.lastIndexOf(':');
-        if (colon > 0 && h.indexOf(':') == colon) {
-            try {
-                return Integer.parseInt(h.substring(colon + 1));
-            } catch (NumberFormatException ignored) {
-                // 不是端口，用默认控制口
-            }
-        }
-        return Protocol.TCP_CONTROL_PORT;
-    }
+    private int controlPort() { return new ControlEndpoint(host).port; }
 
     // ---------- 小工具 ----------
 

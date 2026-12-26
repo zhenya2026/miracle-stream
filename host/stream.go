@@ -263,8 +263,12 @@ func captureArgs(capture string, p StreamParams) ([]string, string) {
 			fmt.Sprintf("testsrc2=size=%dx%d:rate=%d", p.Width, p.Height, p.FPS),
 			"-vf", "format=nv12"}, "testsrc"
 	case "gdigrab":
-		return []string{"-f", "gdigrab", "-framerate", fmt.Sprint(p.FPS),
-			"-draw_mouse", "1", "-i", "desktop", "-vf", scale}, "gdigrab"
+		args := []string{"-f", "gdigrab", "-framerate", fmt.Sprint(p.FPS), "-draw_mouse", "1"}
+		// Match DXGI and the input coordinate system on multi-monitor desktops.
+		if w, h := desktopSize(); w > 0 && h > 0 {
+			args = append(args, "-offset_x", "0", "-offset_y", "0", "-video_size", fmt.Sprintf("%dx%d", w, h))
+		}
+		return append(args, "-i", "desktop", "-vf", scale), "gdigrab"
 	default: // ddagrab：DXGI Desktop Duplication
 		return []string{"-f", "lavfi", "-i",
 			fmt.Sprintf("ddagrab=output_idx=0:framerate=%d:draw_mouse=1", p.FPS),
@@ -323,6 +327,14 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
+	capture := strings.ToLower(s.h.cfg.Capture)
+	if capture == "auto" {
+		if runtime.GOOS == "windows" {
+			capture = "ddagrab"
+		} else {
+			capture = "testsrc"
+		}
+	}
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
@@ -336,26 +348,22 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 	s.params = p
 	s.encoderActual = enc
 	s.startedAt = time.Now()
+	s.lastKeyframe, s.lastIDR, s.paceNext = time.Time{}, s.startedAt, time.Time{}
+	s.videoCancel = nil
 	s.cancel = cancel
 	sessionID := s.sessionID
+	s.captureActual = capture
 	s.mu.Unlock()
-
-	capture := strings.ToLower(s.h.cfg.Capture)
-	if capture == "auto" {
-		if runtime.GOOS == "windows" {
-			capture = "ddagrab"
-		} else {
-			capture = "testsrc"
-		}
-	}
 	go s.videoLoop(ctx, ffmpeg, enc, capture, p)
 	audioNote := "音频未启用"
 	if p.Audio && s.h.cfg.AudioEnabled {
 		audioNote = s.startAudio(ctx, ffmpeg, capture, p)
 	}
 	s.mu.Lock()
-	s.audioActual = audioNote
-	s.captureActual = capture
+	if sessionID == s.sessionID {
+		s.audioActual = audioNote
+		capture = s.captureActual
+	}
 	s.mu.Unlock()
 
 	log.Printf("开始推流：%dx%d@%d %dkbps 编码器=%s 捕获=%s 音频=%s session=%d",
@@ -377,21 +385,25 @@ func (s *StreamManager) videoLoop(ctx context.Context, ffmpeg, enc, capture stri
 	allowFallback := capture == "ddagrab"
 	for {
 		s.mu.Lock()
+		if ctx.Err() != nil {
+			s.mu.Unlock()
+			return
+		}
 		p = s.params
-		s.mu.Unlock()
 		vctx, vcancel := context.WithCancel(ctx)
-		s.mu.Lock()
 		s.videoCancel = vcancel
 		s.mu.Unlock()
 		start := time.Now()
 		err := s.runVideoOnce(vctx, ffmpeg, enc, capture, p)
+		// Inspect the reason before calling our own cleanup function.
+		restarting := vctx.Err() != nil
 		vcancel()
 		if ctx.Err() != nil {
 			return
 		}
-		if vctx.Err() != nil {
+		if restarting {
 			// 被 request_idr 取消：重启管线出 IDR
-			log.Printf("重启视频管线（IDR 请求）")
+			log.Printf("重启视频管线（请求关键帧或调整画质）")
 			continue
 		}
 		log.Printf("ffmpeg 视频进程退出：%v", err)
@@ -400,11 +412,16 @@ func (s *StreamManager) videoLoop(ctx context.Context, ffmpeg, enc, capture stri
 			capture = "gdigrab"
 			allowFallback = false
 			s.mu.Lock()
-			s.captureActual = capture
+			if ctx.Err() == nil {
+				s.captureActual = capture
+			}
 			s.mu.Unlock()
 			continue
 		}
-		s.Stop("视频管线退出")
+		// Stop only the failed session. The client must also leave its read loop.
+		if owner := s.stopIf("视频管线退出", ctx, nil); owner != nil {
+			owner.Close()
+		}
 		return
 	}
 }
@@ -473,7 +490,8 @@ func (s *StreamManager) startAudio(ctx context.Context, ffmpeg, capture string, 
 	args = append(args, "-vn", "-c:a", "libopus", "-b:a", "128k",
 		"-ar", "48000", "-ac", "2",
 		"-frame_duration", fmt.Sprint(p.AudioFrameMs),
-		"-application", "lowdelay", "-f", "ogg", "pipe:1")
+		"-application", "lowdelay", "-f", "ogg",
+		"-page_duration", fmt.Sprint(p.AudioFrameMs*1000), "-flush_packets", "1", "pipe:1")
 	cmd := hiddenCommandContext(ctx, ffmpeg, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -528,22 +546,28 @@ func (s *StreamManager) Reconfigure(p StreamParams) (map[string]any, error) {
 }
 
 func (s *StreamManager) Stop(reason string) {
+	s.stopIf(reason, nil, nil)
+}
+
+// Match and cancel under the same lock so a stale handler cannot stop a new session.
+func (s *StreamManager) stopIf(reason string, ctx context.Context, conn net.Conn) net.Conn {
 	s.mu.Lock()
-	if !s.running {
+	if !s.running || (ctx != nil && ctx.Err() != nil) || (conn != nil && s.owner != conn) {
 		s.mu.Unlock()
-		return
+		return nil
 	}
-	cancel := s.cancel
+	owner := s.owner
+	if s.cancel != nil {
+		s.cancel()
+	}
 	s.running = false
 	s.sessionID = 0
 	s.owner = nil
 	s.videoDst, s.audioDst = nil, nil
 	s.mu.Unlock()
 	log.Printf("停止推流：%s", reason)
-	if cancel != nil {
-		cancel()
-	}
 	s.h.input.ReleaseAll()
+	return owner
 }
 
 func (s *StreamManager) Status() map[string]any {
@@ -765,7 +789,9 @@ func (s *StreamManager) pumpH264(r io.Reader) {
 		if auConfig {
 			flags |= flagConfig
 		}
+		s.mu.Lock()
 		ts := uint32(time.Since(s.startedAt).Milliseconds())
+		s.mu.Unlock()
 		s.sendVideo(flags, s.frameID.Add(1), ts, au.Bytes())
 		s.frames.Add(1)
 		au.Reset()

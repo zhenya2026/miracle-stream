@@ -10,8 +10,8 @@ android {
         applicationId 'com.miracle.stream'
         minSdk 26
         targetSdk 34
-        versionCode 35
-        versionName '3.5-override-fix'
+        versionCode 36
+        versionName '3.6'
     }
 
     signingConfigs {

@@ -58,9 +58,7 @@ func (h *Host) handleConn(conn net.Conn) {
 	defer func() {
 		close(c.done)
 		// 推流的归属连接断开 = 手机走了，停流并释放键鼠
-		if h.stream.ownerIs(conn) {
-			h.stream.Stop("手机控制连接断开")
-		}
+		h.stream.stopIf("手机控制连接断开", nil, conn)
 		conn.Close()
 	}()
 	if !c.auth() {
@@ -76,12 +74,6 @@ func (h *Host) handleConn(conn net.Conn) {
 			return
 		}
 	}
-}
-
-func (s *StreamManager) ownerIs(conn net.Conn) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.running && s.owner == conn
 }
 
 func (c *connHandler) send(obj map[string]any) {
@@ -176,7 +168,7 @@ func (c *connHandler) auth() bool {
 			// 已配对口令失效：明确告诉手机重新输连接码，不计数、不锁 IP
 			c.send(map[string]any{"type": "error", "code": "auth_failed",
 				"need_pair": true,
-				"message": "已保存的配对口令已失效，请重新输入计算机端显示的连接码"})
+				"message":   "已保存的配对口令已失效，请重新输入计算机端显示的连接码"})
 			log.Printf("%s 已保存口令失效，已提示重新配对（不计入限速）", c.peer)
 			return false
 		}
@@ -216,7 +208,7 @@ func (c *connHandler) auth() bool {
 	h.authFailed(c.peerIP)
 	c.send(map[string]any{"type": "error", "code": "auth_failed",
 		"need_pair": true,
-		"message": "连接码错误，请核对计算机端托盘菜单里显示的连接码"})
+		"message":   "连接码错误，请核对计算机端托盘菜单里显示的连接码"})
 	log.Printf("%s 连接码鉴权失败，已拒绝", c.peer)
 	return false
 }
@@ -228,7 +220,7 @@ func (c *connHandler) dispatch(msg map[string]any) bool {
 	case "ping":
 		c.send(map[string]any{"type": "pong", "version": protocolVersion,
 			"time": time.Now().Unix(), "host_name": h.name,
-			"stream": h.stream.Status(), "message": "电脑主机在线"})
+			"stream": h.stream.Status(), "message": "电脑主机在线", "cursor": cursorStreamFraction(h.stream.paramsSnapshot())})
 	case "stats", "status":
 		c.send(map[string]any{"type": msg["type"], "host_name": h.name,
 			"stream": h.stream.Status(), "share_dir": h.cfg.ShareDir,
@@ -383,6 +375,38 @@ func (c *connHandler) listFiles() {
 	c.send(map[string]any{"type": "file_list", "files": files})
 }
 
+// Reserve before replying ready. A concurrent transfer may already be
+// writing the same name even when the final file is not yet visible.
+func reserveUpload(dir, name string) (*os.File, string, error) {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 0; ; i++ {
+		candidate := name
+		if i > 0 {
+			candidate = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+		}
+		final := filepath.Join(dir, candidate)
+		part := final + ".part"
+		f, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		// Recheck after obtaining the reservation, including a completed rename.
+		_, err = os.Lstat(final)
+		if os.IsNotExist(err) {
+			return f, final, nil
+		}
+		f.Close()
+		os.Remove(part)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+}
+
 func (c *connHandler) upload(msg map[string]any) bool {
 	nameRaw, _ := msg["name"].(string)
 	name, err := safeBasename(nameRaw)
@@ -399,37 +423,36 @@ func (c *connHandler) upload(msg map[string]any) bool {
 	}
 	share := c.h.cfg.ShareDir
 	_ = os.MkdirAll(share, 0o755)
-	final := filepath.Join(share, name)
-	if _, err := os.Stat(final); err == nil { // 同名不覆盖，加序号
-		ext := filepath.Ext(name)
-		stem := strings.TrimSuffix(name, ext)
-		for i := 1; ; i++ {
-			final = filepath.Join(share, fmt.Sprintf("%s (%d)%s", stem, i, ext))
-			if _, err := os.Stat(final); os.IsNotExist(err) {
-				break
-			}
-		}
-	}
-	part := final + ".part"
-	c.send(map[string]any{"type": "ready", "name": filepath.Base(final)})
-	_ = c.conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
-	f, err := os.Create(part)
+	f, final, err := reserveUpload(share, name)
 	if err != nil {
 		c.sendErr("upload_failed", err.Error())
 		return false
 	}
+	part := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			os.Remove(part)
+		}
+	}()
+	c.send(map[string]any{"type": "ready", "name": filepath.Base(final)})
+	_ = c.conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
 	sha := sha256.New()
 	written, copyErr := io.CopyN(io.MultiWriter(f, sha), c.reader, size)
-	f.Close()
+	closeErr := f.Close()
 	if copyErr != nil || written != size {
-		os.Remove(part)
 		log.Printf("%s 上传中断 %s：%d/%d %v", c.peer, name, written, size, copyErr)
 		return false
+	}
+	if closeErr != nil {
+		c.sendErr("upload_failed", closeErr.Error())
+		return true
 	}
 	if err := os.Rename(part, final); err != nil {
 		c.sendErr("upload_failed", err.Error())
 		return true
 	}
+	committed = true
 	c.send(map[string]any{"type": "upload_ok", "name": filepath.Base(final),
 		"size": size, "sha256": hex.EncodeToString(sha.Sum(nil)),
 		"message": "已保存到电脑：" + filepath.Base(final)})

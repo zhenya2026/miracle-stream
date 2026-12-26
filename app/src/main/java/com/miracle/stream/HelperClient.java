@@ -99,7 +99,6 @@ final class HelperClient {
         }
     }
 
-    private static final int CONTROL_PORT = 48990;
     private static final int LAN_CONNECT_TIMEOUT_MS = 2000;
     private static final int REMOTE_CONNECT_TIMEOUT_MS = 6000;
     private static final int IO_TIMEOUT_MS = 30000;
@@ -642,7 +641,12 @@ final class HelperClient {
     /** 不做 DNS 的快速判断：字面私网 IP 或 .local 结尾算局域网。 */
     static boolean looksLan(String host) {
         if (host == null) return false;
-        String h = host.trim().toLowerCase(java.util.Locale.US);
+        String h;
+        try {
+            h = new ControlEndpoint(host).host.toLowerCase(java.util.Locale.US);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
         if (h.endsWith(".local")) return true;
         int[] ip = parseIpv4(h);
         return ip != null && isPrivateIpv4(ip);
@@ -672,14 +676,15 @@ final class HelperClient {
     }
 
     private Conn connectOne(String candidate) throws Exception {
-        InetAddress address = InetAddress.getByName(candidate);
+        ControlEndpoint endpoint = new ControlEndpoint(candidate);
+        InetAddress address = InetAddress.getByName(endpoint.host);
         boolean lan = address.isSiteLocalAddress() || address.isLinkLocalAddress()
                 || address.isLoopbackAddress();
         Socket socket = new Socket();
-        LanNetwork.bind(socket, candidate);
+        LanNetwork.bind(socket, endpoint.host);
         socket.setReceiveBufferSize(1024 * 1024);
         socket.setSendBufferSize(1024 * 1024);
-        socket.connect(new InetSocketAddress(address, CONTROL_PORT),
+        socket.connect(new InetSocketAddress(address, endpoint.port),
                 lan ? LAN_CONNECT_TIMEOUT_MS : REMOTE_CONNECT_TIMEOUT_MS);
         socket.setTcpNoDelay(true);
         socket.setSoTimeout(IO_TIMEOUT_MS);

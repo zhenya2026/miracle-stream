@@ -146,7 +146,7 @@ public class StreamActivity extends Activity {
     private SurfaceView surfaceView;
     // 虚拟光标：电脑光标在画面里太小/捕获不稳，手机端叠加绘制跟随位置
     private View cursorView;
-    private float cursorFx = 0.5f, cursorFy = 0.5f; // 串流帧分数坐标
+    private final PointerPosition pointer = new PointerPosition();
     private int desktopW, desktopH;
     private TextView statusView;
     private LinearLayout logPanel;
@@ -189,10 +189,9 @@ public class StreamActivity extends Activity {
     private volatile boolean micOn;
     private AudioRecord audioRecord;
     private Thread micThread;
-    // 画面：只保留完整模式，等比显示不裁切（用户定版）
-    // 鼠标速度档：默认中档 0.8（旧版 1.6 太快，用户反馈）
+    // 中档下，画面内指针与手指移动相同距离。
     private int mouseSpeedIdx = 1;
-    private static final float[] MOUSE_SPEEDS = {0.5f, 0.8f, 1.2f};
+    private static final float[] MOUSE_SPEEDS = {0.6f, 1f, 1.5f};
     private static final String[] MOUSE_SPEED_LABELS = {"慢", "中", "快"};
     private FrameLayout rootLayout;
     private int displayMode; // 0完整等比 1铺满裁切 2拉伸铺满
@@ -391,8 +390,8 @@ public class StreamActivity extends Activity {
             @Override
             protected void onDraw(Canvas canvas) {
                 if (surfaceView == null || surfaceView.getWidth() <= 0) return;
-                float x = surfaceView.getLeft() + cursorFx * surfaceView.getWidth();
-                float y = surfaceView.getTop() + cursorFy * surfaceView.getHeight();
+                float x = surfaceView.getLeft() + (float) pointer.x * surfaceView.getWidth();
+                float y = surfaceView.getTop() + (float) pointer.y * surfaceView.getHeight();
                 float u = dp(1);
                 arrow.reset();
                 arrow.moveTo(x, y);
@@ -416,12 +415,9 @@ public class StreamActivity extends Activity {
         // 打开后不自动隐藏，手动点「收起」才滑回右侧。
         menuPanel = new LinearLayout(this);
         menuPanel.setOrientation(LinearLayout.VERTICAL);
-        // iOS 毛玻璃：半透明深色渐变 + 细白描边 + 柔和阴影（安卓无窗口内背景模糊 API，
-        // 以高透叠层模拟磨砂感，左侧画面透过面板仍可辨）
-        GradientDrawable menuBg = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{Color.argb(175, 42, 50, 66), Color.argb(175, 20, 26, 38)});
-        float corner = dp(6); // 长方形小圆角，不用大圆角
+        GradientDrawable menuBg = new GradientDrawable();
+        menuBg.setColor(0xfa101e33);
+        float corner = dp(20);
         // 圆角顺序：左上、右上、右下、左下（每角 x/y）；贴右边缘的两角为直角
         menuBg.setCornerRadii(new float[]{corner, corner, 0, 0, 0, 0, corner, corner});
         menuBg.setStroke(dp(1), Color.argb(66, 255, 255, 255));
@@ -437,8 +433,8 @@ public class StreamActivity extends Activity {
         statusRow.setOrientation(LinearLayout.HORIZONTAL);
         statusRow.setGravity(Gravity.CENTER_VERTICAL);
         statusView = new TextView(this);
-        statusView.setTextColor(Color.WHITE);
-        statusView.setTextSize(13);
+        statusView.setTextColor(0xff8af5dc);
+        statusView.setTextSize(12);
         statusView.setText(sessionStatus);
         statusRow.addView(statusView, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -474,12 +470,11 @@ public class StreamActivity extends Activity {
             tabRow.addView(tabButtons[t]);
         }
         equalizeRow(tabRow);
-        // 扁平化：不显示页签层级，全部功能按顺序平铺在一个列表里滚动
-        tabRow.setVisibility(View.GONE);
+        menuPanel.addView(tabRow);
         for (int t = 0; t < tabPages.length; t++) {
             tabPages[t] = new LinearLayout(this);
             tabPages[t].setOrientation(LinearLayout.VERTICAL);
-            tabPages[t].setVisibility(View.VISIBLE); // 扁平平铺，全部顺序展示
+            tabPages[t].setVisibility(t == 0 ? View.VISIBLE : View.GONE);
             menuPanel.addView(tabPages[t]);
         }
 
@@ -506,29 +501,16 @@ public class StreamActivity extends Activity {
             refreshMenuLabels();
             if (toGamepad) {
                 setMenuVisible(false);
-                Toast.makeText(this, "虚拟手柄已开启（已锁定，点击按键外不切换；点  打开手柄设置）",
+                Toast.makeText(this, "虚拟手柄已开启（已锁定，点击按键外不切换；在菜单的外设页可调整手柄）",
                         Toast.LENGTH_SHORT).show();
             } else pokeMenu();
         });
         opPage.addView(listRow("✦", modeButtons[MODE_GAMEPAD]));
-        opPage.addView(listRow("◎", overlayButton("平板触控", v -> {
-            setInputMode(MODE_TOUCH);
-            Toast.makeText(this, "平板触控：点击定位光标，按住滑动拖拽，长按触发右键，双指滑动滚动",
-                    Toast.LENGTH_LONG).show();
-            refreshMenuLabels(); pokeMenu();
-        })));
-        opPage.addView(listRow("➤", overlayButton("虚拟鼠标", v -> {
-            setInputMode(MODE_MOUSE);
-            Toast.makeText(this, "虚拟鼠标：单指滑动移动光标，轻点为左键，按住并以第二指轻点为右键，长按拖拽",
-                    Toast.LENGTH_LONG).show();
-            refreshMenuLabels(); pokeMenu();
-        })));
+        opPage.addView(listRow("?", overlayButton("手势说明", v -> showGestureHelp())));
         viewOnlyButton = overlayButton("", v -> { toggleViewOnly(); pokeMenu(); });
         opPage.addView(listRow("◉", viewOnlyButton));
         // 系统快捷操作列表行
         opPage.addView(menuGroupLabel("系统快捷操作"));
-        opPage.addView(listRow("▦", overlayButton("显示桌面", v -> shortcut(0x44, 8, "显示桌面 Win+D"))));
-        opPage.addView(listRow("⊞", overlayButton("展示所有窗口", v -> shortcut(0x09, 8, "所有窗口 Win+Tab"))));
         opPage.addView(listRow("☰", overlayButton("任务管理器", v -> shortcut(0x1B, 3, "任务管理器 Ctrl+Shift+Esc"))));
         opPage.addView(listRow("⚿", overlayButton("锁定桌面", v -> shortcut(0x4C, 8, "锁定桌面 Win+L"))));
         opPage.addView(listRow("↻", overlayButton("重新启动计算机", v -> {
@@ -605,6 +587,7 @@ public class StreamActivity extends Activity {
                         .putInt("width", w).putInt("height", h).apply();
                 WIDTH = w;
                 HEIGHT = h;
+                pointer.fit(w, h, desktopW, desktopH);
                 surfaceView.getHolder().setFixedSize(w, h);
                 synchronized (codecLock) {
                     releaseCodecLocked();
@@ -659,6 +642,9 @@ public class StreamActivity extends Activity {
             refreshMenuLabels();
             pokeMenu();
         });
+        equalizeRow(dispRow);
+        dispPage.addView(dispRow);
+        dispRow = menuRow();
         dispRow.addView(lowLatencyButton);
         dispRow.addView(overlayButton("画中画小窗", v -> enterPip()));
         equalizeRow(dispRow);
@@ -759,6 +745,9 @@ public class StreamActivity extends Activity {
         soundButton = overlayButton("", v -> {
             toggleMuted(); pokeMenu();
         });
+        equalizeRow(devRow3);
+        devPage.addView(devRow3);
+        devRow3 = menuRow();
         devRow3.addView(soundButton);
         micButton = overlayButton("", v -> {
             toggleMic(); pokeMenu();
@@ -847,15 +836,21 @@ public class StreamActivity extends Activity {
         moreRow.addView(overlayButton("配对码", v -> {
             setMenuVisible(false); showTokenDialog();
         }));
-        moreRow.addView(overlayButton("诊断日志", v -> {
+        equalizeRow(moreRow);
+        morePage.addView(moreRow);
+        LinearLayout diagnostics = menuRow();
+        diagnostics.addView(overlayButton("诊断日志", v -> {
             boolean show = logPanel.getVisibility() != View.VISIBLE;
             logPanel.setVisibility(show ? View.VISIBLE : View.GONE);
             pokeMenu();
         }));
-        moreRow.addView(overlayButton("操作说明", v -> { showGestureHelp(); pokeMenu(); }));
-        moreRow.addView(overlayButton("断开", v -> stopAndFinish(true)));
-        equalizeRow(moreRow);
-        morePage.addView(moreRow);
+        diagnostics.addView(overlayButton("操作说明", v -> { showGestureHelp(); pokeMenu(); }));
+        equalizeRow(diagnostics);
+        morePage.addView(diagnostics);
+        Button leave = overlayButton("断开串流", v -> stopAndFinish(true));
+        leave.setTextColor(0xffffa9a9);
+        morePage.addView(leave, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
 
         menuScroll = new ScrollView(this);
         menuScroll.setVerticalScrollBarEnabled(false);
@@ -872,6 +867,7 @@ public class StreamActivity extends Activity {
         // 全屏透明遮罩垫在面板下层：菜单打开时点面板外空白即关闭，
         // 触摸不穿透到串流画面/手柄层，避免误操作电脑
         menuScrim = new View(this);
+        menuScrim.setBackgroundColor(0x28051020);
         menuScrim.setVisibility(View.GONE);
         menuScrim.setOnTouchListener((v, e) -> {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -888,15 +884,14 @@ public class StreamActivity extends Activity {
 
         // 悬浮小按钮：菜单唯一入口，菜单关闭时常驻右上角，点开菜单
         floatButton = new Button(this);
-        floatButton.setText("");
+        floatButton.setText("菜单");
         floatButton.setTextSize(16);
         floatButton.setTextColor(Color.argb(200, 255, 255, 255));
         floatButton.setAllCaps(false);
-        GradientDrawable floatBg = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{Color.argb(200, 71, 85, 105), Color.argb(200, 30, 41, 59)});
-        floatBg.setCornerRadius(dp(6)); // 长方形浮雕，不用圆形
-        floatBg.setStroke(dp(1), Color.argb(120, 255, 255, 255));
+        GradientDrawable floatBg = new GradientDrawable();
+        floatBg.setColor(0xe4102037);
+        floatBg.setCornerRadius(dp(14));
+        floatBg.setStroke(dp(1), 0x9053e5da);
         floatButton.setBackground(floatBg);
         floatButton.setElevation(dp(6));
         floatButton.setStateListAnimator(null);
@@ -1014,13 +1009,17 @@ public class StreamActivity extends Activity {
             @Override
             public void onCursorSync(double x01, double y01, int dw, int dh) {
                 runOnUiThread(() -> {
-                    cursorFx = (float) Math.max(0, Math.min(1, x01));
-                    cursorFy = (float) Math.max(0, Math.min(1, y01));
-                    if (dw > 0) desktopW = dw;
-                    if (dh > 0) desktopH = dh;
-                    if (cursorView != null) cursorView.invalidate();
-                    appendLog("光标位置已同步 " + Math.round(cursorFx * 100) + "%,"
-                            + Math.round(cursorFy * 100) + "%");
+                    if (dw > 0 && dh > 0) {
+                        desktopW = dw;
+                        desktopH = dh;
+                        pointer.fit(WIDTH, HEIGHT, dw, dh);
+                    }
+                    // Ignore stale heartbeats while moving or dragging.
+                    if (maxPointers == 0 && !leftDown
+                            && android.os.SystemClock.uptimeMillis() - lastMoveSentMs > 500) {
+                        pointer.set(x01, y01);
+                        cursorView.invalidate();
+                    }
                 });
             }
 
@@ -1028,6 +1027,11 @@ public class StreamActivity extends Activity {
             public void onError(String message) {
                 errorStatus = message;
                 appendLog("会话错误: " + message);
+                runOnUiThread(() -> {
+                    if (finishingSession) return;
+                    Toast.makeText(StreamActivity.this, message, Toast.LENGTH_LONG).show();
+                    stopAndFinish(false);
+                });
             }
 
             @Override
@@ -1156,6 +1160,8 @@ public class StreamActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        cancelPointer();
+        if (gamepadOverlay != null && inputMode == MODE_GAMEPAD) gamepadOverlay.resetState();
         // 画中画小窗中不结束串流（小窗继续出画面）；非画中画切后台立即断开防发热
         //（月光后台未停的教训）；正常退出走 isFinishing 不重复处理
         if (inPip || (Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode())) {
@@ -1225,6 +1231,7 @@ public class StreamActivity extends Activity {
         cleanupExtras();
         handler.removeCallbacks(statsRunnable);
         handler.removeCallbacks(hideMenuRunnable);
+        handler.removeCallbacks(longPressRunnable);
         if (session != null) session.stop(true);
         synchronized (codecLock) {
             releaseCodecLocked();
@@ -1539,7 +1546,30 @@ public class StreamActivity extends Activity {
     private long lastTapUpMs;
     private float lastTapX, lastTapY;
     private long lastMoveSentMs;
-    private float pendingDx, pendingDy;
+    private float scrollDistance;
+    private int tapping;
+    private final Runnable releaseTap = () -> {
+        if (tapping != 0 && session != null) session.mouseButton(false, tapping);
+        tapping = 0;
+    };
+    private final Runnable hidePrediction = () -> cursorView.setVisibility(View.INVISIBLE);
+
+    private void finishTap() {
+        handler.removeCallbacks(releaseTap);
+        releaseTap.run();
+    }
+
+    private void cancelPointer() {
+        handler.removeCallbacks(longPressRunnable);
+        finishTap();
+        if (leftDown && session != null) session.mouseButton(false, 1);
+        leftDown = false;
+        maxPointers = 0;
+        primaryPointerId = -1;
+        lastTapUpMs = 0;
+        ignoreGesture = true;
+    }
+
     private final Runnable longPressRunnable = () -> {
         if (viewOnly || ignoreGesture || maxPointers != 1 || movedFar || session == null) return;
         longPressFired = true;
@@ -1555,7 +1585,7 @@ public class StreamActivity extends Activity {
     private boolean onStreamTouch(View view, MotionEvent e) {
         // 手柄模式锁定：覆盖层已吞触摸，这里再兜底，绝不触发鼠标/切模式
         if (inputMode == MODE_GAMEPAD) return true;
-        if (session == null) return true;
+        if (session == null || !session.isControlConnected()) return true;
         if (viewOnly) {
             // 观看模式：触摸不发给电脑；菜单只由右上角悬浮按钮打开（退出观看走菜单）
             return true;
@@ -1565,6 +1595,7 @@ public class StreamActivity extends Activity {
             case MotionEvent.ACTION_DOWN: {
                 float x = e.getX(), y = e.getY();
                 // 屏幕上方不再是菜单热区（横屏误触）：菜单只由右上角悬浮按钮打开
+                finishTap();
                 ignoreGesture = false;
                 // 滑动中途不让父容器/系统手势抢走触摸（防断触）
                 if (view.getParent() != null) {
@@ -1573,7 +1604,7 @@ public class StreamActivity extends Activity {
                 downX = lastX = x; downY = lastY = y;
                 downMs = System.currentTimeMillis();
                 movedFar = false; scrolled = false; rightFired = false;
-                longPressFired = false; maxPointers = 1; scrollAccum = 0;
+                longPressFired = false; maxPointers = 1; scrollAccum = scrollDistance = 0;
                 primaryPointerId = e.getPointerId(0);
                 handler.removeCallbacks(longPressRunnable);
                 handler.postDelayed(longPressRunnable, 500);
@@ -1607,6 +1638,8 @@ public class StreamActivity extends Activity {
                     if (pIdx >= 0) { lastX = e.getX(pIdx); lastY = e.getY(pIdx); }
                     if (maxPointers < 3) { // 三指手势不滚动
                         float cy = centroidY(e);
+                        scrollDistance += cy - lastScrollY;
+                        if (Math.abs(scrollDistance) >= dp(4)) scrolled = true;
                         scrollAccum += (cy - lastScrollY) * 2f;
                         lastScrollY = cy;
                         int amount = (int) scrollAccum;
@@ -1627,52 +1660,7 @@ public class StreamActivity extends Activity {
                     lastY = downY = e.getY(0);
                 }
                 float x = e.getX(idx), y = e.getY(idx);
-                // 坐标跳变过滤：单事件位移异常大视为触摸不连续，重置锚点不发送
-                if (Math.abs(x - lastX) > dp(160) || Math.abs(y - lastY) > dp(160)) {
-                    lastX = x; lastY = y;
-                    break;
-                }
-                if (Math.hypot(x - downX, y - downY) > dp(18)) { // 阈值太小手指抖动就判滑动、轻点不发
-                    if (!movedFar) {
-                        movedFar = true;
-                        handler.removeCallbacks(longPressRunnable);
-                        // 触摸屏点住滑动=拖拽：移动开始才按下左键
-                        if (inputMode == MODE_TOUCH && !leftDown && !longPressFired) {
-                            sendAbs(downX, downY);
-                            session.mouseButton(true, 1); leftDown = true;
-                        }
-                    }
-                }
-                if (inputMode == MODE_TOUCH) {
-                    sendAbs(x, y);
-                } else {
-                    float speed = MOUSE_SPEEDS[mouseSpeedIdx];
-                    // 历史采样点逐段累加，滑动轨迹不丢段（防断触/跳格）
-                    float hx = lastX, hy = lastY;
-                    for (int h = 0; h < e.getHistorySize(); h++) {
-                        float px = e.getHistoricalX(idx, h);
-                        float py = e.getHistoricalY(idx, h);
-                        if (Math.abs(px - hx) <= dp(160) && Math.abs(py - hy) <= dp(160)) {
-                            pendingDx += (px - hx) * speed;
-                            pendingDy += (py - hy) * speed;
-                        }
-                        hx = px; hy = py;
-                    }
-                    pendingDx += (x - hx) * speed;
-                    pendingDy += (y - hy) * speed;
-                    // 不再 UI 层 8ms 限频饿死：整型部分立即发，余数保留累加；
-                    // 会话层 16ms 合并 + tick 定时冲刷兜底
-                    if (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1) {
-                        int dx = (int) pendingDx;
-                        int dy = (int) pendingDy;
-                        if (dx != 0 || dy != 0) {
-                            session.mouseMoveRel(dx, dy);
-                            moveCursorBy(dx, dy);
-                            pendingDx -= dx; pendingDy -= dy;
-                        }
-                    }
-                }
-                lastX = x; lastY = y;
+                moveSinglePointer(x, y);
                 break;
             }
             case MotionEvent.ACTION_POINTER_UP: {
@@ -1706,10 +1694,9 @@ public class StreamActivity extends Activity {
                 }
                 handler.removeCallbacks(longPressRunnable);
                 if (ignoreGesture) { ignoreGesture = false; break; }
-                if (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1) {
-                    session.mouseMoveRel(Math.round(pendingDx), Math.round(pendingDy));
+                if (action == MotionEvent.ACTION_UP && maxPointers == 1) {
+                    moveSinglePointer(e.getX(), e.getY());
                 }
-                pendingDx = 0; pendingDy = 0;
                 boolean wasLeftDown = leftDown;
                 if (leftDown) { session.mouseButton(false, 1); leftDown = false; }
                 long held = System.currentTimeMillis() - downMs;
@@ -1772,33 +1759,54 @@ public class StreamActivity extends Activity {
     }
 
     private void click(int button) {
+        finishTap();
+        tapping = button;
         session.mouseButton(true, button);
-        handler.postDelayed(() -> { if (session != null) session.mouseButton(false, button); }, 60);
+        handler.postDelayed(releaseTap, 60);
     }
 
-    private void moveCursorTo(float viewX, float viewY) {
-        int w = surfaceView.getWidth(), h = surfaceView.getHeight();
-        if (w <= 0 || h <= 0) return;
-        cursorFx = Math.max(0f, Math.min(1f, viewX / w));
-        cursorFy = Math.max(0f, Math.min(1f, viewY / h));
-        if (cursorView != null) cursorView.invalidate();
-    }
-
-    private void moveCursorBy(int dx, int dy) {
-        float scaleX = desktopW > 0 ? desktopW : WIDTH;
-        float scaleY = desktopH > 0 ? desktopH : HEIGHT;
-        cursorFx = Math.max(0f, Math.min(1f, cursorFx + dx / scaleX));
-        cursorFy = Math.max(0f, Math.min(1f, cursorFy + dy / scaleY));
-        if (cursorView != null) cursorView.invalidate();
+    private void moveSinglePointer(float x, float y) {
+        if (!movedFar) {
+            float slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+            if (!leftDown && Math.hypot(x - downX, y - downY) <= slop) return;
+            movedFar = true;
+            handler.removeCallbacks(longPressRunnable);
+            if (inputMode == MODE_TOUCH && !leftDown && !longPressFired) {
+                sendAbs(downX, downY);
+                session.mouseButton(true, 1);
+                leftDown = true;
+            }
+        }
+        if (inputMode == MODE_TOUCH) {
+            sendAbs(x, y);
+        } else if (x != lastX || y != lastY) {
+            // The difference of endpoints includes historical samples. Track the
+            // visible surface, preserving fast swipes and sub-pixel movement.
+            pointer.move(x - lastX, y - lastY, surfaceView.getWidth(),
+                    surfaceView.getHeight(), MOUSE_SPEEDS[mouseSpeedIdx]);
+            sendPointer();
+        }
+        lastX = x;
+        lastY = y;
     }
 
     private void sendAbs(float x, float y) {
-        moveCursorTo(x, y);
         int w = surfaceView.getWidth(), h = surfaceView.getHeight();
         if (w <= 0 || h <= 0) return;
-        int ax = Math.round(x / w * (WIDTH - 1));
-        int ay = Math.round(y / h * (HEIGHT - 1));
-        session.mouseMoveAbs(ax, ay, WIDTH, HEIGHT);
+        pointer.set(x / w, y / h);
+        sendPointer();
+    }
+
+    private void sendPointer() {
+        lastMoveSentMs = android.os.SystemClock.uptimeMillis();
+        // The captured desktop already includes its own cursor. Only draw the
+        // prediction while input is in flight, so two arrows never linger.
+        cursorView.setVisibility(View.VISIBLE);
+        cursorView.invalidate();
+        handler.removeCallbacks(hidePrediction);
+        handler.postDelayed(hidePrediction, 180);
+        session.mouseMoveAbs(pointer.wireX(), pointer.wireY(),
+                PointerPosition.UNITS, PointerPosition.UNITS);
     }
 
     private void updateStatus() {
@@ -1865,6 +1873,7 @@ public class StreamActivity extends Activity {
     // ---------- 输入模式 / 声音 ----------
 
     private void setInputMode(int mode) {
+        if (mode != inputMode) cancelPointer();
         if (gamepadOverlay != null && inputMode == MODE_GAMEPAD && mode != MODE_GAMEPAD) {
             gamepadOverlay.setEditMode(false);
             gamepadOverlay.resetState(); // 先发中立帧再切走，防主机端粘键
@@ -1875,7 +1884,7 @@ public class StreamActivity extends Activity {
             gamepadOverlay.setVisibility(mode == MODE_GAMEPAD ? View.VISIBLE : View.GONE);
         }
         if (cursorView != null) {
-            cursorView.setVisibility(mode == MODE_GAMEPAD ? View.GONE : View.VISIBLE);
+            cursorView.setVisibility(View.INVISIBLE);
             cursorView.invalidate();
         }
         for (int i = 0; i < modeButtons.length; i++) {
@@ -1897,36 +1906,23 @@ public class StreamActivity extends Activity {
         appendLog("声音=" + (muted ? "静音" : "开"));
     }
 
-    /**
-     * 长方形浮雕按钮背景：小圆角（5dp，不是圆形/胶囊）+ 上亮下暗渐变 + 描边，
-     * 配 elevation 投影。选中=蓝色浮雕，未选中=深色玻璃浮雕
-     *（模式/页签/帧率/画质/分辨率/列表行共用）。
-     */
     private GradientDrawable frostedBg(boolean selected) {
-        GradientDrawable chip = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                selected
-                        ? new int[]{Color.argb(235, 56, 150, 255), Color.argb(235, 0, 102, 220)}
-                        : new int[]{Color.argb(110, 255, 255, 255), Color.argb(48, 255, 255, 255)});
-        chip.setCornerRadius(dp(5));
-        chip.setStroke(dp(1), Color.argb(selected ? 140 : 90, 255, 255, 255));
-        return chip;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(selected ? 0xff205ae2 : 0xff213550);
+        bg.setCornerRadius(dp(11));
+        return bg;
     }
 
-    /** 长方形开关背景（替代圆形/胶囊 Switch）：开=绿色浮雕，关=灰色凹陷。 */
     private GradientDrawable switchBg(boolean checked) {
-        GradientDrawable bg = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                checked
-                        ? new int[]{Color.rgb(74, 222, 128), Color.rgb(22, 163, 74)}
-                        : new int[]{Color.argb(90, 100, 116, 139), Color.argb(70, 71, 85, 105)});
-        bg.setCornerRadius(dp(4));
-        bg.setStroke(dp(1), Color.argb(120, 255, 255, 255));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(checked ? 0xff047760 : 0xff445772);
+        bg.setCornerRadius(dp(12));
         return bg;
     }
 
     private void setChipSelected(Button b, boolean selected) {
         if (b == null) return;
+        b.setSelected(selected);
         b.setBackground(frostedBg(selected));
     }
 
@@ -2033,8 +2029,9 @@ public class StreamActivity extends Activity {
     private void selectTab(int tab) {
         if (tab < 0 || tab >= tabPages.length) return;
         currentTab = tab;
+        if (menuScroll != null) menuScroll.scrollTo(0, 0);
         for (int i = 0; i < tabPages.length; i++) {
-            if (tabPages[i] != null) tabPages[i].setVisibility(View.VISIBLE);
+            if (tabPages[i] != null) tabPages[i].setVisibility(i == currentTab ? View.VISIBLE : View.GONE);
         }
         refreshMenuLabels();
     }
@@ -2058,10 +2055,7 @@ public class StreamActivity extends Activity {
     /** 观看模式开关：开时先发中立帧/松开左键再拦截，防计算机端粘键。 */
     private void toggleViewOnly() {
         if (!viewOnly) {
-            if (leftDown && session != null) {
-                session.mouseButton(false, 1);
-                leftDown = false;
-            }
+            cancelPointer();
             if (gamepadOverlay != null) gamepadOverlay.resetState();
             if (keyboardOpen) setKeyboardOpen(false);
             viewOnly = true;
@@ -2069,6 +2063,7 @@ public class StreamActivity extends Activity {
                     Toast.LENGTH_SHORT).show();
         } else {
             viewOnly = false;
+            if (clipboardAuto) startClipboardPoll();
             Toast.makeText(this, "已退出观看模式，可恢复控制计算机",
                     Toast.LENGTH_SHORT).show();
         }
@@ -2307,7 +2302,7 @@ public class StreamActivity extends Activity {
             @Override
             public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
                 alphaLabel.setText("透明度：" + (progress + 20) + "%");
-                if (fromUser) applyAppearance(-1, (progress + 20) / 100f, -1);
+                if (fromUser) applyAppearance(null, (progress + 20) / 100f, -1);
             }
             @Override public void onStartTrackingTouch(SeekBar bar) { }
             @Override public void onStopTrackingTouch(SeekBar bar) { }
@@ -2325,7 +2320,7 @@ public class StreamActivity extends Activity {
             @Override
             public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
                 depthLabel.setText("立体深度：" + progress + "%");
-                if (fromUser) applyAppearance(-1, -1, progress / 100f);
+                if (fromUser) applyAppearance(null, -1, progress / 100f);
             }
             @Override public void onStartTrackingTouch(SeekBar bar) { }
             @Override public void onStopTrackingTouch(SeekBar bar) { }
@@ -2353,10 +2348,10 @@ public class StreamActivity extends Activity {
                 .show();
     }
 
-    /** color=-1/alpha<0/depth<0 表示该项不变。 */
-    private void applyAppearance(int color, float alpha, float depth) {
+    /** color=null/alpha<0/depth<0 表示该项不变。 */
+    private void applyAppearance(Integer color, float alpha, float depth) {
         gamepadOverlay.setAppearance(
-                color >= 0 || color == 0 ? color : gamepadOverlay.btnColor(),
+                color != null ? color : gamepadOverlay.btnColor(),
                 alpha >= 0 ? alpha : gamepadOverlay.btnAlpha(),
                 depth >= 0 ? depth : gamepadOverlay.btnDepth());
     }
@@ -2461,7 +2456,9 @@ public class StreamActivity extends Activity {
                 } else {
                     // 拿不到大小才整读内存（32MB 上限），正常文件走流式不限大小
                     byte[] bytes = readAllBytes(uri);
-                    helper.sendFile(name, bytes);
+                    helper.sendStream(name, bytes.length, new java.io.ByteArrayInputStream(bytes),
+                            (done, total, percent, bps) -> runOnUiThread(() ->
+                                    updateTransferText(done, total, percent, bps)), transferCallback());
                 }
             } catch (Exception e) {
                 appendLog("发送文件失败: " + e.getMessage());
@@ -2880,7 +2877,7 @@ public class StreamActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setBackground(frostedBg(false));
-        row.setElevation(dp(3)); // 浮雕投影
+        row.setElevation(0);
         row.setPadding(dp(12), dp(2), dp(10), dp(2));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
@@ -2888,8 +2885,9 @@ public class StreamActivity extends Activity {
         row.setLayoutParams(rlp);
         TextView ic = new TextView(this);
         ic.setText(icon);
+        ic.setTextColor(0xff8af5dc);
         ic.setTextSize(17);
-        row.addView(ic);
+        row.addView(ic, new LinearLayout.LayoutParams(dp(28), LinearLayout.LayoutParams.WRAP_CONTENT));
         btn.setBackgroundColor(Color.TRANSPARENT);
         btn.setElevation(0);
         btn.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
@@ -2945,7 +2943,7 @@ public class StreamActivity extends Activity {
     private void equalizeRow(LinearLayout row) {
         for (int i = 0; i < row.getChildCount(); i++) {
             View child = row.getChildAt(i);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1f);
             if (i > 0) lp.leftMargin = dp(6);
             child.setLayoutParams(lp);
         }
@@ -3012,7 +3010,7 @@ public class StreamActivity extends Activity {
         TextView label = new TextView(this);
         label.setText(s);
         label.setTextSize(12);
-        label.setTextColor(Color.argb(200, 154, 168, 188));
+        label.setTextColor(0xffa9bfdc);
         label.setPadding(dp(4), dp(10), 0, 0);
         return label;
     }
@@ -3182,22 +3180,24 @@ public class StreamActivity extends Activity {
         }
     }
 
-    /** 抽屉内按钮：长方形浮雕阴影、小圆角、13sp、单行，不用圆形/胶囊。 */
+    /** 抽屉内按钮允许换行，在窄屏上按可用宽度调整文字。 */
     private Button overlayButton(String text, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setText(text);
         b.setTextSize(13);
         b.setTextColor(Color.rgb(235, 240, 247));
         b.setAllCaps(false);
-        b.setSingleLine(true);
+        b.setMaxLines(2);
+        b.setAutoSizeTextTypeUniformWithConfiguration(11, 14, 1,
+                android.util.TypedValue.COMPLEX_UNIT_SP);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setMinHeight(0);
         b.setMinimumHeight(0);
         b.setBackground(frostedBg(false));
         b.setStateListAnimator(null); // 去掉默认按压抬升，保持毛玻璃柔和阴影
-        b.setElevation(dp(4));
-        b.setPadding(dp(8), dp(6), dp(8), dp(6));
+        b.setElevation(0);
+        b.setPadding(dp(3), dp(4), dp(3), dp(4));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(8);

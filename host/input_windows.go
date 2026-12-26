@@ -7,6 +7,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"syscall"
 	"unsafe"
@@ -23,18 +24,16 @@ const (
 	inputMouse    = 0
 	inputKeyboard = 1
 
-	mouseMoveFlag     = 0x0001
-	mouseLeftDown     = 0x0002
-	mouseLeftUp       = 0x0004
-	mouseRightDown    = 0x0008
-	mouseRightUp      = 0x0010
-	mouseMiddleDown   = 0x0020
-	mouseMiddleUp     = 0x0040
-	mouseWheelFlag    = 0x0800
-	mouseXDown        = 0x0080
-	mouseXUp          = 0x0100
-	mouseAbsoluteFlag = 0x8000
-	mouseVirtualDesk  = 0x4000
+	mouseMoveFlag   = 0x0001
+	mouseLeftDown   = 0x0002
+	mouseLeftUp     = 0x0004
+	mouseRightDown  = 0x0008
+	mouseRightUp    = 0x0010
+	mouseMiddleDown = 0x0020
+	mouseMiddleUp   = 0x0040
+	mouseWheelFlag  = 0x0800
+	mouseXDown      = 0x0080
+	mouseXUp        = 0x0100
 
 	keyUpFlag    = 0x0002
 	keyUnicodeFl = 0x0004
@@ -63,9 +62,16 @@ func mouseInput(dx, dy int32, mouseData, flags uint32) {
 	sendInput(&in)
 }
 
+// Use physical pixels in the captured primary monitor. SendInput with
+// VIRTUALDESK would stretch the primary image over all attached monitors.
+var procSetCursorPos = user32.NewProc("SetCursorPos")
+
+func setCursorPixel(x, y int) { procSetCursorPos.Call(uintptr(x), uintptr(y)) }
 func injectMouseMove(x01, y01 float64) {
-	mouseInput(int32(x01*65535), int32(y01*65535), 0,
-		mouseMoveFlag|mouseAbsoluteFlag|mouseVirtualDesk)
+	w, h := desktopSize()
+	if w > 0 && h > 0 {
+		setCursorPixel(int(math.Round(x01*float64(w-1))), int(math.Round(y01*float64(h-1))))
+	}
 }
 
 // desktopSize 主显示器像素尺寸（捕获 output_idx=0 即主屏）。
@@ -85,7 +91,7 @@ func cursorPos01() (float64, float64, bool) {
 	if r == 0 || dw <= 0 || dh <= 0 {
 		return 0, 0, false
 	}
-	return float64(pt.x) / float64(dw), float64(pt.y) / float64(dh), true
+	return clamp01(float64(pt.x) / float64(max(1, dw-1))), clamp01(float64(pt.y) / float64(max(1, dh-1))), true
 }
 
 // injectMouseMoveRel 相对移动改走绝对定位：读当前光标位置加位移再定位，
@@ -101,9 +107,7 @@ func injectMouseMoveRel(dx, dy int) {
 	}
 	nx := min(max(int(pt.x)+dx, 0), dw-1)
 	ny := min(max(int(pt.y)+dy, 0), dh-1)
-	mouseInput(int32(float64(nx)/float64(dw)*65535),
-		int32(float64(ny)/float64(dh)*65535), 0,
-		mouseMoveFlag|mouseAbsoluteFlag|mouseVirtualDesk)
+	setCursorPixel(nx, ny)
 }
 
 func injectMouseButton(button string, down bool) {

@@ -9,6 +9,10 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.RippleDrawable;
+import android.widget.ImageView;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -73,17 +77,15 @@ public class MainActivity extends Activity {
     static final int PORT_VIDEO_UDP = 48991;
     static final int PORT_AUDIO_UDP = 48992;
     private static final int REQ_PICK_FILE = 71;
-    // 浅色主题：浅灰背景 / 白卡片 / 深色字 / 蓝绿强调
-    private static final int BG = Color.rgb(242, 245, 248);
+    private static final int BG = 0xfff3f6fb;
     private static final int CARD = Color.WHITE;
-    private static final int CARD_LINE = Color.rgb(226, 232, 240);
-    private static final int TEXT = Color.rgb(26, 35, 50);
-    private static final int SUB = Color.rgb(100, 116, 139);
-    private static final int FAINT = Color.rgb(148, 163, 184);
-    private static final int BLUE = Color.rgb(37, 99, 235);
-    private static final int TEAL = Color.rgb(13, 148, 136);
-    private static final int ACCENT = Color.rgb(16, 185, 129); // 在线绿点
-    private static final int ACCENT_SOFT = Color.rgb(224, 242, 254);
+    private static final int CARD_LINE = 0xffe1e8f1;
+    private static final int TEXT = 0xff102341;
+    private static final int SUB = 0xff526781;
+    private static final int FAINT = 0xff708199;
+    private static final int BLUE = 0xff205ae2;
+    private static final int TEAL = 0xff047760;
+    private static final int ACCENT_SOFT = 0xffe8f0ff;
     // 人话画质档：流畅/均衡/清晰，一键同时定帧率+码率，小白不用懂参数
     static final String[] PRESET_NAMES = {"流畅", "均衡", "清晰"};
     static final int[] PRESET_FPS = {60, 90, 120};
@@ -109,7 +111,8 @@ public class MainActivity extends Activity {
     private LinearLayout detailPanel;
     private final List<Button> tabButtons = new ArrayList<>();
     private int currentTab; // 0 我的设备 / 1 远程协助 / 2 我的
-    private TextView statusView;
+    private TextView statusView, pageTitle;
+    private ImageView scene;
     private ProgressBar spinner;
     // 已连接主机卡片状态行（ip -> 状态文字）：扫描到在线时原地升级为在线
     private final Map<String, TextView> hostStatusViews = new LinkedHashMap<>();
@@ -146,6 +149,10 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         LanNetwork.init(this); // 局域网发现/连接绕过 VPN 走 WiFi 物理网络
 
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(CARD);
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
         shell.setBackgroundColor(BG);
@@ -154,46 +161,55 @@ public class MainActivity extends Activity {
         pageScroll.setFillViewport(true);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(24), dp(20), dp(24));
+        root.setPadding(dp(18), dp(12), dp(18), dp(24));
         pageScroll.addView(root, matchWrap());
         shell.addView(pageScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 共享页头：标题 + 状态 + PIN，三个页签和详情页都看得见连接进度
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout header = gridRow();
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView logo = text("▶", 24, Color.WHITE, true);
-        logo.setGravity(Gravity.CENTER);
-        GradientDrawable logoBg = embossedBg(Color.rgb(59, 130, 246),
-                Color.rgb(13, 116, 104), Color.rgb(30, 90, 180));
-        logo.setBackground(logoBg);
-        logo.setElevation(dp(4));
-        header.addView(logo, new LinearLayout.LayoutParams(dp(64), dp(48)));
-        LinearLayout headerTexts = new LinearLayout(this);
-        headerTexts.setOrientation(LinearLayout.VERTICAL);
-        headerTexts.setPadding(dp(14), 0, 0, 0);
-        headerTexts.addView(text("奇迹串流", 28, TEXT, true));
-        headerTexts.addView(text("选择设备即可开始远程串流与控制", 14, SUB, false));
-        header.addView(headerTexts);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_launcher_foreground);
+        logo.setBackground(shape(TEXT, 11, 0));
+        logo.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        header.addView(logo, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        TextView brand = text("奇迹串流", 21, TEXT, true);
+        brand.setPadding(dp(10), 0, 0, 0);
+        header.addView(brand, gridLp(false));
+        Button add = smallButton("添加设备", v -> showTab(1));
+        add.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_add, 0, 0, 0);
+        add.setTextColor(BLUE);
+        add.setBackground(ripple(ACCENT_SOFT, 16, 0));
+        header.addView(add, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
         root.addView(header, withBottom(matchWrap(), 18));
 
-        LinearLayout statusCard = card();
-        LinearLayout statusRow = new LinearLayout(this);
-        statusRow.setOrientation(LinearLayout.HORIZONTAL);
-        statusRow.setGravity(Gravity.CENTER_VERTICAL);
-        // 长方形进度条（不用圆形转圈）
-        spinner = new ProgressBar(this, null,
-                android.R.attr.progressBarStyleHorizontal);
+        LinearLayout hero = gridRow();
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable sky = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xff101f3b, 0xff173b62, 0xff126474});
+        sky.setCornerRadius(dp(22));
+        hero.setBackground(sky);
+        hero.setPadding(dp(20), dp(14), dp(6), dp(14));
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        pageTitle = text("我的设备", 24, Color.WHITE, true);
+        copy.addView(pageTitle);
+        statusView = text("正在准备…", 13, 0xffcdf1ff, false);
+        statusView.setPadding(0, dp(8), 0, dp(6));
+        statusView.setLineSpacing(dp(3), 1f);
+        statusView.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        copy.addView(statusView);
+        spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         spinner.setIndeterminate(true);
-        statusRow.addView(spinner, new LinearLayout.LayoutParams(dp(56), dp(12)));
-        statusView = text("正在准备…", 17, TEXT, true);
-        statusView.setPadding(dp(12), 0, 0, 0);
-        statusRow.addView(statusView, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        statusCard.addView(statusRow);
-        root.addView(statusCard, withBottom(matchWrap(), 16));
-
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(0xff5ff3d7));
+        copy.addView(spinner, new LinearLayout.LayoutParams(dp(88), dp(8)));
+        hero.addView(copy, gridLp(false));
+        scene = new ImageView(this);
+        scene.setImageResource(R.drawable.ic_scene);
+        int artWidth = Math.min(dp(154), getResources().getDisplayMetrics().widthPixels * 36 / 100);
+        hero.addView(scene, new LinearLayout.LayoutParams(artWidth, dp(112)));
+        root.addView(hero, withBottom(matchWrap(), 18));
 
         devicesPanel = panel();
         assistPanel = panel();
@@ -216,14 +232,18 @@ public class MainActivity extends Activity {
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setBackgroundColor(Color.WHITE);
         nav.setPadding(dp(12), dp(8), dp(12), dp(8));
-        String[] tabLabels = {"🖥\n我的设备", "🌐\n远程协助", "👤\n我的"};
+        String[] tabLabels = {"设备", "连接", "设置"};
         for (int i = 0; i < tabLabels.length; i++) {
             final int idx = i;
             Button tab = new Button(this);
             tab.setText(tabLabels[i]);
-            tab.setTextSize(14);
+            tab.setTextSize(12);
+            tab.setCompoundDrawablePadding(dp(4));
+            tab.setStateListAnimator(null);
+            tab.setMinWidth(0);
+            tab.setMinimumWidth(0);
             tab.setAllCaps(false);
-            tab.setPadding(dp(8), dp(8), dp(8), dp(8));
+            tab.setPadding(0, dp(6), 0, dp(6));
             tab.setOnClickListener(v -> showTab(idx));
             tabButtons.add(tab);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -241,7 +261,7 @@ public class MainActivity extends Activity {
                 appendLog("初始化完成");
             } catch (Exception e) {
                 appendLog("初始化失败: " + e);
-                setStatus("初始化失败，请在「我的」页面查看诊断日志", false);
+                setStatus("初始化失败，请在「设置」页面查看诊断日志", false);
             }
         });
         // 连接过的主机立即显示卡片，不等扫描；扫描只是把状态更新为在线
@@ -276,61 +296,68 @@ public class MainActivity extends Activity {
     }
 
     private void refreshTabButtons() {
+        boolean detail = detailPanel.getVisibility() == View.VISIBLE;
+        pageTitle.setText(detail ? "设备详情" : new String[]{"我的设备", "添加设备", "串流设置"}[currentTab]);
+        scene.setVisibility(!detail && currentTab == 0 ? View.VISIBLE : View.GONE);
+        int[] icons = {R.drawable.ic_devices, R.drawable.ic_connect, R.drawable.ic_settings};
         for (int i = 0; i < tabButtons.size(); i++) {
             boolean sel = i == currentTab;
-            if (sel) {
-                tabButtons.get(i).setBackground(embossedBg(
-                        Color.rgb(240, 249, 255), Color.rgb(186, 230, 253),
-                        Color.rgb(125, 190, 230)));
-                tabButtons.get(i).setElevation(dp(3));
-            } else {
-                tabButtons.get(i).setBackground(embossedBg(
-                        Color.WHITE, Color.rgb(226, 232, 240), CARD_LINE));
-                tabButtons.get(i).setElevation(dp(1));
-            }
-            tabButtons.get(i).setTextColor(sel ? BLUE : SUB);
-            tabButtons.get(i).setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            Button tab = tabButtons.get(i);
+            Drawable icon = getDrawable(icons[i]).mutate();
+            icon.setTint(sel ? BLUE : SUB);
+            tab.setCompoundDrawablesWithIntrinsicBounds(null, icon, null, null);
+            tab.setBackground(ripple(sel ? ACCENT_SOFT : CARD, 16, 0));
+            tab.setTextColor(sel ? BLUE : SUB);
+            tab.setSelected(sel);
+            tab.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
     }
 
     // ---------- 页签一：我的设备（极简：状态在页头 + 设备卡片 + 重新找电脑） ----------
 
     private void buildDevicesPanel() {
+        LinearLayout tools = gridRow();
+        tools.setGravity(Gravity.CENTER_VERTICAL);
+        tools.addView(text("电脑列表", 18, TEXT, true), gridLp(false));
+        rescanButton = smallButton("重新搜索", v -> {
+            suppressAutoRemoteOnce = false;
+            startScan();
+        });
+        rescanButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_refresh, 0, 0, 0);
+        rescanButton.setCompoundDrawablePadding(dp(5));
+        rescanButton.setTextColor(BLUE);
+        rescanButton.setBackground(ripple(BG, 12, 0));
+        tools.addView(rescanButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
+        devicesPanel.addView(tools, withBottom(matchWrap(), 6));
         hostList = new LinearLayout(this);
         hostList.setOrientation(LinearLayout.VERTICAL);
         devicesPanel.addView(hostList);
 
-        emptyView = text("未发现可用设备\n请确认计算机已开机、主机程序正在运行，且手机与计算机连接同一 WiFi 网络",
-                15, SUB, false);
-        emptyView.setGravity(Gravity.CENTER);
-        emptyView.setPadding(dp(8), dp(18), dp(8), dp(18));
+        emptyView = text("在电脑上打开奇迹串流主机，确认手机和电脑连着同一个 Wi-Fi。", 15, SUB, false);
+        emptyView.setLineSpacing(dp(5), 1f);
+        emptyView.setPadding(dp(20), dp(22), dp(20), dp(22));
+        emptyView.setBackground(shape(CARD, 18, CARD_LINE));
         emptyView.setVisibility(View.GONE);
-        devicesPanel.addView(emptyView);
-
-        rescanButton = bigButton("🔍 重新搜索", true, v -> {
-            suppressAutoRemoteOnce = false;
-            startScan();
-        });
-        devicesPanel.addView(rescanButton, withBottom(matchWrap(), 10));
+        devicesPanel.addView(emptyView, withBottom(matchWrap(), 14));
+        Button manual = bigButton("输入地址连接", false, v -> showTab(1));
+        manual.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_connect, 0, 0, 0);
+        manual.setTextColor(BLUE);
+        devicesPanel.addView(manual, matchWrap());
     }
 
     // ---------- 页签二：远程协助（5G 直连 + 手动 IP） ----------
 
     private void buildAssistPanel() {
-        assistPanel.addView(text("远程协助", 24, TEXT, true));
-        TextView sub = text("通过移动网络远程连接家中计算机", 14, SUB, false);
-        sub.setPadding(0, dp(4), 0, dp(16));
-        assistPanel.addView(sub);
-
         // 5G/外网直连卡：域名或公网 IP + 配对码，记住；局域网扫不到自动切这里
         LinearLayout remoteCard = card();
-        remoteCard.addView(text("🌐 远程连接（5G / 外网）", 18, TEXT, true));
+        remoteCard.addView(text("远程连接", 18, TEXT, true));
         TextView remoteHint = text("输入计算机的远程地址与配对码；使用前需在路由器中配置端口转发",
                 13, SUB, false);
         remoteHint.setPadding(0, dp(4), 0, dp(8));
         remoteCard.addView(remoteHint);
         remoteHostInput = new EditText(this);
-        remoteHostInput.setHint("计算机远程地址（域名或公网 IP）");
+        remoteHostInput.setHint("域名或公网 IP，可加端口");
         remoteHostInput.setHintTextColor(FAINT);
         remoteHostInput.setTextColor(TEXT);
         remoteHostInput.setInputType(InputType.TYPE_CLASS_TEXT
@@ -390,7 +417,7 @@ public class MainActivity extends Activity {
 
         // 手动 IP 连接：扫不到时直接填地址
         LinearLayout manualCard = card();
-        manualCard.addView(text("⌨ 手动连接", 18, TEXT, true));
+        manualCard.addView(text("局域网连接", 18, TEXT, true));
         TextView manualHint = text("未自动发现设备时，可手动输入计算机地址", 13, SUB, false);
         manualHint.setPadding(0, dp(4), 0, dp(8));
         manualCard.addView(manualHint);
@@ -402,7 +429,7 @@ public class MainActivity extends Activity {
         ipInput.setText(sp("probe").getString("ip", ""));
         styleInput(ipInput);
         manualCard.addView(ipInput, withBottom(matchWrap(), 10));
-        manualCard.addView(bigButton("连接此设备（奇迹串流主机）", true, v -> {
+        manualCard.addView(bigButton("连接局域网电脑", true, v -> {
             String ip = ipInput.getText().toString().trim();
             if (ip.isEmpty()) {
                 Toast.makeText(this, "请输入计算机 IP 地址", Toast.LENGTH_SHORT).show();
@@ -411,7 +438,7 @@ public class MainActivity extends Activity {
             sp("stream").edit().putBoolean("viewOnly", false).apply();
             connect(ip, ip, false, savedPairCode(ip));
         }), withBottom(matchWrap(), 8));
-        assistPanel.addView(manualCard, withBottom(matchWrap(), 16));
+        assistPanel.addView(manualCard, 0, withBottom(matchWrap(), 16));
     }
 
     // ---------- 页签三：我的（分类设置 + 诊断日志） ----------
@@ -421,11 +448,6 @@ public class MainActivity extends Activity {
     // helper/clipboardAuto|token，gamepad/skin|deadzone|vibrate|swapAB。
 
     private void buildMinePanel() {
-        minePanel.addView(text("我的", 24, TEXT, true));
-        TextView sub = text("各项设置将在下次连接时自动生效", 14, SUB, false);
-        sub.setPadding(0, dp(4), 0, dp(16));
-        minePanel.addView(sub);
-
         // 网络
         LinearLayout net = categoryCard(minePanel, "网络");
         choiceRow(net, "带宽限制", "限制串流最大码率；「自动」表示不设上限",
@@ -441,7 +463,7 @@ public class MainActivity extends Activity {
                 },
                 idx -> sp("stream").edit().putInt("bitrate",
                         new int[]{0, 8000, 14000, 30000}[idx]).apply());
-        toggleRow(net, "直接连接", "局域网未发现设备时，自动连接远程协助中配置的地址",
+        toggleRow(net, "直接连接", "局域网未发现设备时，自动连接连接页中配置的地址",
                 () -> sp("remote").getBoolean("auto", true),
                 on -> {
                     sp("remote").edit().putBoolean("auto", on).apply();
@@ -681,6 +703,8 @@ public class MainActivity extends Activity {
         row.addView(texts, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView valueView = text("", 15, enabled ? SUB : FAINT, false);
+        valueView.setMaxWidth(dp(115));
+        valueView.setGravity(Gravity.END);
         row.addView(valueView);
         TextView chevron = text("  ›", 18, enabled ? FAINT : CARD_LINE, false);
         row.addView(chevron);
@@ -764,9 +788,9 @@ public class MainActivity extends Activity {
                 String host = e.getKey();
                 long start = System.currentTimeMillis();
                 try (Socket socket = new Socket()) {
-                    LanNetwork.bind(socket, host);
-                    socket.connect(new InetSocketAddress(
-                            InetAddress.getByName(host), PORT_CONTROL_TCP), 3000);
+                    ControlEndpoint endpoint = new ControlEndpoint(host);
+                    LanNetwork.bind(socket, endpoint.host);
+                    socket.connect(new InetSocketAddress(endpoint.host, endpoint.port), 3000);
                     long ms = System.currentTimeMillis() - start;
                     sb.append(e.getValue()).append(" ").append(host)
                             .append("：").append(ms).append(" ms\n");
@@ -822,12 +846,11 @@ public class MainActivity extends Activity {
         LinearLayout headRow = new LinearLayout(this);
         headRow.setOrientation(LinearLayout.HORIZONTAL);
         headRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView icon = text("🖥", 30, TEXT, false);
-        icon.setGravity(Gravity.CENTER);
-        icon.setBackground(embossedBg(Color.rgb(236, 253, 245),
-                Color.rgb(167, 243, 208), Color.rgb(110, 200, 160)));
-        icon.setElevation(dp(3));
-        headRow.addView(icon, new LinearLayout.LayoutParams(dp(72), dp(56)));
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_devices);
+        icon.setPadding(dp(11), dp(11), dp(11), dp(11));
+        icon.setBackground(shape(ACCENT_SOFT, 15, 0));
+        headRow.addView(icon, new LinearLayout.LayoutParams(dp(54), dp(54)));
         LinearLayout headTexts = new LinearLayout(this);
         headTexts.setOrientation(LinearLayout.VERTICAL);
         headTexts.setPadding(dp(14), 0, 0, 0);
@@ -840,16 +863,16 @@ public class MainActivity extends Activity {
         detailPanel.addView(headCard, withBottom(matchWrap(), 14));
 
         // 大「进入桌面」
-        Button enter = bigButton("▶ 进入桌面", true, v -> enterDesktop(false));
+        Button enter = bigButton("进入桌面", true, v -> enterDesktop(false));
         enter.setTextSize(20);
         enter.setPadding(dp(16), dp(20), dp(16), dp(20));
         detailPanel.addView(enter, withBottom(matchWrap(), 14));
 
         // 功能格：文件传输 / 观看模式 / 终端 / 更多工具
         LinearLayout grid1 = gridRow();
-        grid1.addView(detailButton("📁 文件传输",
+        grid1.addView(detailButton("文件传输",
                 v -> showFileDialog()), gridLp(false));
-        grid1.addView(detailButton("👀 观看模式",
+        grid1.addView(detailButton("观看模式",
                 v -> enterDesktop(true)), gridLp(true));
         detailPanel.addView(grid1, withBottom(matchWrap(), 10));
 
@@ -857,12 +880,12 @@ public class MainActivity extends Activity {
         morePanel.setOrientation(LinearLayout.VERTICAL);
         morePanel.setVisibility(View.GONE);
         LinearLayout grid2 = gridRow();
-        grid2.addView(detailButton("⌨ 终端", v -> showTerminalDialog()),
+        grid2.addView(detailButton("终端", v -> showTerminalDialog()),
                 gridLp(false));
-        Button moreButton = detailButton("🛠 更多工具 ▾", v -> {
+        Button moreButton = detailButton("更多工具 ▾", v -> {
             boolean show = morePanel.getVisibility() != View.VISIBLE;
             morePanel.setVisibility(show ? View.VISIBLE : View.GONE);
-            ((Button) v).setText(show ? "🛠 更多工具 ▴" : "🛠 更多工具 ▾");
+            ((Button) v).setText(show ? "更多工具 ▴" : "更多工具 ▾");
         });
         grid2.addView(moreButton, gridLp(true));
         detailPanel.addView(grid2, withBottom(matchWrap(), 10));
@@ -870,11 +893,11 @@ public class MainActivity extends Activity {
         // 更多工具：远程开机 / 重启 / 关机
         LinearLayout moreCard = card();
         LinearLayout powerRow = gridRow();
-        powerRow.addView(detailButton("⏰ 远程开机",
+        powerRow.addView(detailButton("远程开机",
                 v -> wakeOnLan()), gridLp(false));
-        powerRow.addView(detailButton("🔄 重启",
+        powerRow.addView(detailButton("重启",
                 v -> confirmPower("restart", "重新启动计算机")), gridLp(true));
-        powerRow.addView(detailButton("⏻ 关机",
+        powerRow.addView(detailButton("关机",
                 v -> confirmPower("shutdown", "关闭计算机")), gridLp(true));
         moreCard.addView(powerRow);
         Button pairButton = smallButton("修改配对码", v -> {
@@ -887,14 +910,6 @@ public class MainActivity extends Activity {
         morePanel.addView(moreCard);
         detailPanel.addView(morePanel, withBottom(matchWrap(), 14));
 
-        // 快速启动区：主机只提供桌面
-        detailPanel.addView(sectionLabel("快速启动"), withBottom(matchWrap(), 8));
-        LinearLayout quickCard = card();
-        quickCard.addView(bigButton("🖥 进入桌面", false, v -> enterDesktop(false)),
-                withBottom(matchWrap(), 8));
-        quickCard.addView(text("主机目前仅提供桌面串流，未提供独立应用列表；"
-                + "进入桌面后即可打开计算机上的程序。", 13, SUB, false));
-        detailPanel.addView(quickCard, withBottom(matchWrap(), 10));
     }
 
     private LinearLayout gridRow() {
@@ -910,7 +925,7 @@ public class MainActivity extends Activity {
         return lp;
     }
 
-    /** 详情功能按钮（长方形浮雕，见 bigButton）。 */
+    /** 详情功能按钮（统一按钮样式）。 */
     private Button detailButton(String label, View.OnClickListener listener) {
         Button b = bigButton(label, false, listener);
         b.setTextSize(16);
@@ -1518,7 +1533,7 @@ public class MainActivity extends Activity {
             // 已有卡片（连接过的主机先显示）：扫描确认在线后原地更新状态行
             TextView st = hostStatusViews.get(ip);
             if (st != null && !remembered) {
-                st.setText("● 在线 · 奇迹串流 · " + ip);
+                st.setText("在线  ·  " + ip);
                 st.setTextColor(TEAL);
                 TextView nv = hostNameViews.get(ip);
                 if (nv != null) nv.setText(name);
@@ -1526,6 +1541,7 @@ public class MainActivity extends Activity {
             return;
         }
         LinearLayout card = card();
+        card.setBackground(ripple(CARD, 18, CARD_LINE));
         card.setClickable(true);
         // 点卡片进设备详情（不直接连）；长按改配对码
         card.setOnClickListener(v -> showDetail(ip, name, remote));
@@ -1538,37 +1554,32 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView icon = text("🖥", 28, TEXT, false);
-        icon.setGravity(Gravity.CENTER);
-        icon.setBackground(embossedBg(Color.rgb(236, 253, 245),
-                Color.rgb(167, 243, 208), Color.rgb(110, 200, 160)));
-        icon.setElevation(dp(3));
-        row.addView(icon, new LinearLayout.LayoutParams(dp(68), dp(52)));
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_devices);
+        icon.setPadding(dp(11), dp(11), dp(11), dp(11));
+        icon.setBackground(shape(ACCENT_SOFT, 15, 0));
+        row.addView(icon, new LinearLayout.LayoutParams(dp(48), dp(48)));
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setPadding(dp(14), 0, dp(10), 0);
-        TextView nameView = text(name, 20, TEXT, true);
+        TextView nameView = text(name, 17, TEXT, true);
+        nameView.setMaxLines(2);
+        nameView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(nameView);
         hostNameViews.put(ip, nameView);
         TextView status = text(remembered
-                ? "● 已连接过 · 点击连接 · " + ip
-                : "● 在线 · 奇迹串流 · " + ip,
-                14, remembered ? SUB : TEAL, false);
+                ? "最近连接  ·  " + ip
+                : "在线  ·  " + ip,
+                12, remembered ? SUB : TEAL, false);
         texts.addView(status);
         hostStatusViews.put(ip, status);
         row.addView(texts, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        // 「连接」按钮直接进桌面（与点卡片进详情区分）：长方形浮雕，不用胶囊
-        Button go = new Button(this);
-        go.setText("连接");
-        go.setTextSize(16);
-        go.setTextColor(Color.WHITE);
-        go.setTypeface(Typeface.DEFAULT_BOLD);
-        go.setAllCaps(false);
-        go.setBackground(embossedBg(Color.rgb(59, 130, 246),
-                Color.rgb(13, 116, 104), Color.rgb(30, 90, 180)));
-        go.setElevation(dp(4));
-        go.setPadding(dp(22), dp(10), dp(22), dp(10));
+        Button go = bigButton("连接", true, null);
+        go.setTextSize(15);
+        go.setMinWidth(dp(68));
+        go.setMinimumWidth(dp(68));
+        go.setPadding(dp(12), dp(8), dp(12), dp(8));
         go.setOnClickListener(v -> {
             sp("stream").edit().putBoolean("viewOnly", false).apply();
             connect(ip, name, remote, savedPairCode(ip));
@@ -1776,7 +1787,7 @@ public class MainActivity extends Activity {
                     appendLog("    原因: " + cause);
                     cause = cause.getCause();
                 }
-                setStatus("连接失败：检查配对码/主机程序/端口，去「我的」页复制诊断日志",
+                setStatus("连接失败：检查配对码/主机程序/端口，去「设置」页复制诊断日志",
                         false);
             } finally {
                 busy = false;
@@ -1828,26 +1839,23 @@ public class MainActivity extends Activity {
         });
     }
 
-    /**
-     * 长方形浮雕背景：小圆角（6dp，不是圆形/胶囊）+ 上亮下暗渐变 + 描边，
-     * 配 View elevation 投影形成浮雕质感。按钮/卡片/图标底统一走这里。
-     */
-    private GradientDrawable embossedBg(int topColor, int bottomColor, int strokeColor) {
-        GradientDrawable bg = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{topColor, bottomColor});
-        bg.setCornerRadius(dp(6));
-        bg.setStroke(dp(1), strokeColor);
+    private GradientDrawable shape(int fill, int radius, int line) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(fill);
+        bg.setCornerRadius(dp(radius));
+        if (line != 0) bg.setStroke(Math.max(1, dp(1)), line);
         return bg;
+    }
+
+    private RippleDrawable ripple(int fill, int radius, int line) {
+        return new RippleDrawable(ColorStateList.valueOf(0x304b9aff), shape(fill, radius, line), null);
     }
 
     private LinearLayout card() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(18), dp(16), dp(18), dp(16));
-        card.setBackground(embossedBg(Color.WHITE,
-                Color.rgb(232, 238, 245), CARD_LINE));
-        card.setElevation(dp(4));
+        card.setBackground(shape(CARD, 18, CARD_LINE));
         return card;
     }
 
@@ -1858,10 +1866,8 @@ public class MainActivity extends Activity {
     }
 
     private void styleInput(EditText input) {
-        // 输入框反向渐变（上暗下亮）做凹陷浮雕，与凸起按钮区分
-        input.setBackground(embossedBg(Color.rgb(226, 232, 240),
-                Color.WHITE, CARD_LINE));
-        input.setElevation(dp(1));
+        input.setBackground(shape(BG, 12, CARD_LINE));
+        input.setSingleLine(true);
         input.setPadding(dp(16), dp(14), dp(16), dp(14));
         input.setTextSize(16);
     }
@@ -1883,11 +1889,10 @@ public class MainActivity extends Activity {
         b.setTextColor(primary ? Color.WHITE : TEXT);
         if (primary) b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setAllCaps(false);
-        b.setBackground(primary
-                ? embossedBg(Color.rgb(59, 130, 246), Color.rgb(13, 116, 104),
-                        Color.rgb(30, 90, 180))
-                : embossedBg(Color.WHITE, Color.rgb(226, 232, 240), CARD_LINE));
-        b.setElevation(dp(4));
+        b.setBackground(ripple(primary ? BLUE : CARD, 14, primary ? 0 : CARD_LINE));
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        b.setMinHeight(dp(48));
         b.setStateListAnimator(null);
         b.setPadding(dp(16), dp(15), dp(16), dp(15));
         b.setOnClickListener(listener);
@@ -1897,6 +1902,7 @@ public class MainActivity extends Activity {
     private Button smallButton(String s, View.OnClickListener listener) {
         Button b = bigButton(s, false, listener);
         b.setTextSize(14);
+        b.setPadding(dp(10), dp(8), dp(10), dp(8));
         b.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         return b;

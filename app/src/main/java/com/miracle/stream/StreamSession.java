@@ -51,6 +51,7 @@ final class StreamSession implements StreamControl {
 
     private VideoReceiver video;
     private AudioReceiver audio;
+    private boolean muted;
     private Socket controlSocket;
     private OutputStream controlOut;
     private final BlockingQueue<byte[]> outQueue = new LinkedBlockingQueue<>();
@@ -97,19 +98,9 @@ final class StreamSession implements StreamControl {
     StreamSession(String host, String pairingCode, int width, int height,
                   Probe.Logger logger, StreamControl.Callback callback, int fps, int bitrateKbps) {
         // host 可带端口 host:port（公网直连改端口时用），默认协议端口
-        String h = host == null ? "" : host.trim();
-        int port = Protocol.TCP_CONTROL_PORT;
-        int colon = h.lastIndexOf(':');
-        if (colon > 0 && h.indexOf(':') == colon) {
-            try {
-                port = Integer.parseInt(h.substring(colon + 1));
-                h = h.substring(0, colon);
-            } catch (NumberFormatException ignored) {
-                // 不是端口，当完整主机名用
-            }
-        }
-        this.host = h;
-        this.controlPort = port;
+        ControlEndpoint endpoint = new ControlEndpoint(host);
+        this.host = endpoint.host;
+        this.controlPort = endpoint.port;
         this.pairingCode = pairingCode == null ? "" : pairingCode.trim();
         this.width = width > 0 ? width : Protocol.DEFAULT_WIDTH;
         this.height = height > 0 ? height : Protocol.DEFAULT_HEIGHT;
@@ -159,7 +150,10 @@ final class StreamSession implements StreamControl {
                     }
                 });
         video.start();
-        audio = new AudioReceiver(host, Protocol.UDP_AUDIO_PORT, logger);
+        synchronized (this) {
+            audio = new AudioReceiver(host, Protocol.UDP_AUDIO_PORT, logger);
+            audio.setMuted(muted);
+        }
         audio.start();
         if (stopped) throw new IllegalStateException("用户已退出，取消串流");
 
@@ -342,6 +336,11 @@ final class StreamSession implements StreamControl {
                 String type = msg.optString("type", "");
                 switch (type) {
                     case Protocol.MSG_PONG:
+                        JSONObject pos = msg.optJSONObject("cursor");
+                        if (pos != null) {
+                            callback.onCursorSync(pos.optDouble("x", 0.5), pos.optDouble("y", 0.5),
+                                    pos.optInt("desktop_w"), pos.optInt("desktop_h"));
+                        }
                         break;
                     case Protocol.MSG_STREAM_ENDED:
                         if (!stopped) {
@@ -429,18 +428,16 @@ final class StreamSession implements StreamControl {
         flushMouseIfDue(System.currentTimeMillis());
     }
 
-    private void flushMouseIfDue(long now) {
+    private synchronized void flushMouseIfDue(long now) {
         int dx;
         int dy;
-        synchronized (this) {
-            if (pendingDx == 0 && pendingDy == 0) return;
-            if (now - lastMouseFlushMs < MOUSE_FLUSH_MS) return;
-            dx = pendingDx;
-            dy = pendingDy;
-            pendingDx = 0;
-            pendingDy = 0;
-            lastMouseFlushMs = now;
-        }
+        if (pendingDx == 0 && pendingDy == 0) return;
+        if (now - lastMouseFlushMs < MOUSE_FLUSH_MS) return;
+        dx = pendingDx;
+        dy = pendingDy;
+        pendingDx = 0;
+        pendingDy = 0;
+        lastMouseFlushMs = now;
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", Protocol.MSG_MOUSE_MOVE_REL);
@@ -461,14 +458,12 @@ final class StreamSession implements StreamControl {
         flushAbsIfDue(System.currentTimeMillis());
     }
 
-    private void flushAbsIfDue(long now) {
+    private synchronized void flushAbsIfDue(long now) {
         int x, y, w, h;
-        synchronized (this) {
-            if (!pendingAbs || now - lastAbsFlushMs < MOUSE_FLUSH_MS) return;
-            x = pendingAbsX; y = pendingAbsY; w = pendingAbsW; h = pendingAbsH;
-            pendingAbs = false;
-            lastAbsFlushMs = now;
-        }
+        if (!pendingAbs || now - lastAbsFlushMs < MOUSE_FLUSH_MS) return;
+        x = pendingAbsX; y = pendingAbsY; w = pendingAbsW; h = pendingAbsH;
+        pendingAbs = false;
+        lastAbsFlushMs = now;
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", Protocol.MSG_MOUSE_MOVE_ABS);
@@ -489,7 +484,7 @@ final class StreamSession implements StreamControl {
     }
 
     @Override
-    public void mouseButton(boolean down, int button) { // 1左 2中 3右 4/5侧键
+    public synchronized void mouseButton(boolean down, int button) { // 1左 2中 3右 4/5侧键
         flushMouseNow();
         flushAbsNow(); // 点击前先把光标定位消息发出，防点到旧位置
         try {
@@ -610,40 +605,39 @@ final class StreamSession implements StreamControl {
         return Math.round(v * 255f);
     }
 
-    private void flushGamepadIfDue(long now) {
+    private synchronized void flushGamepadIfDue(long now) {
         JSONObject msg;
-        synchronized (this) {
-            boolean keepalive = gamepadEverSent && !gamepadDirty
-                    && now - lastGamepadSentMs >= GAMEPAD_KEEPALIVE_MS;
-            if (!gamepadDirty && !keepalive) return;
-            if (gamepadDirty && now - lastGamepadFlushMs < GAMEPAD_FLUSH_MS
-                    && gamepadEverSent) {
-                return; // 限频，节拍线程稍后刷
-            }
-            try {
-                msg = new JSONObject();
-                msg.put("type", Protocol.MSG_GAMEPAD);
-                msg.put("buttons", gpButtons);
-                msg.put("lx", gpLx);
-                msg.put("ly", gpLy);
-                msg.put("rx", gpRx);
-                msg.put("ry", gpRy);
-                msg.put("lt", gpLt);
-                msg.put("rt", gpRt);
-            } catch (Exception e) {
-                return;
-            }
-            String json = msg.toString();
-            if (!keepalive && json.equals(lastGamepadJson)) {
-                gamepadDirty = false;
-                return;
-            }
-            lastGamepadJson = json;
-            gamepadDirty = false;
-            gamepadEverSent = true;
-            lastGamepadFlushMs = now;
-            lastGamepadSentMs = now;
+        boolean active = (gpButtons | gpLx | gpLy | gpRx | gpRy | gpLt | gpRt) != 0;
+        boolean keepalive = active && gamepadEverSent && !gamepadDirty
+                && now - lastGamepadSentMs >= GAMEPAD_KEEPALIVE_MS;
+        if (!gamepadDirty && !keepalive) return;
+        if (gamepadDirty && now - lastGamepadFlushMs < GAMEPAD_FLUSH_MS
+                && gamepadEverSent) {
+            return; // 限频，节拍线程稍后刷
         }
+        try {
+            msg = new JSONObject();
+            msg.put("type", Protocol.MSG_GAMEPAD);
+            msg.put("buttons", gpButtons);
+            msg.put("lx", gpLx);
+            msg.put("ly", gpLy);
+            msg.put("rx", gpRx);
+            msg.put("ry", gpRy);
+            msg.put("lt", gpLt);
+            msg.put("rt", gpRt);
+        } catch (Exception e) {
+            return;
+        }
+        String json = msg.toString();
+        if (!keepalive && json.equals(lastGamepadJson)) {
+            gamepadDirty = false;
+            return;
+        }
+        lastGamepadJson = json;
+        gamepadDirty = false;
+        gamepadEverSent = true;
+        lastGamepadFlushMs = now;
+        lastGamepadSentMs = now;
         sendInputMessage(msg);
     }
 
@@ -667,7 +661,8 @@ final class StreamSession implements StreamControl {
     }
 
     @Override
-    public void setMuted(boolean muted) {
+    public synchronized void setMuted(boolean muted) {
+        this.muted = muted;
         if (audio != null) audio.setMuted(muted);
     }
 
