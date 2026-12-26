@@ -408,7 +408,7 @@ final class StreamSession implements StreamControl {
     @Override
     public void requestIdrThrottled() {
         long now = System.currentTimeMillis();
-        if (now - lastIdrRequestMs < 1000) return; // IDR 节流 1 秒：丢帧拖影尽快恢复（NACK 已挡掉多数丢包）
+        if (now - lastIdrRequestMs < 400) return; // IDR 节流 400ms：丢帧残影尽快清（主机侧另有 700ms 节流防重启风暴）
         lastIdrRequestMs = now;
         if (controlConnected) {
             send(Protocol.MSG_REQUEST_IDR);

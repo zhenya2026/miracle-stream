@@ -24,7 +24,8 @@ const (
 	inputMouse    = 0
 	inputKeyboard = 1
 
-	mouseMoveFlag   = 0x0001
+	mouseMoveFlag     = 0x0001
+	mouseAbsoluteFlag = 0x8000 // MOUSEEVENTF_ABSOLUTE
 	mouseLeftDown   = 0x0002
 	mouseLeftUp     = 0x0004
 	mouseRightDown  = 0x0008
@@ -67,11 +68,14 @@ func mouseInput(dx, dy int32, mouseData, flags uint32) {
 var procSetCursorPos = user32.NewProc("SetCursorPos")
 
 func setCursorPixel(x, y int) { procSetCursorPos.Call(uintptr(x), uintptr(y)) }
+
+// injectMouseMove 移动电脑真实光标：SendInput 绝对坐标注入（系统级真实鼠标
+// 事件，应用/游戏都认），坐标按主屏归一化到 0..65535；不用 SetCursorPos
+// 单独挪位置（部分程序不认、且不产生鼠标移动事件）。
 func injectMouseMove(x01, y01 float64) {
-	w, h := desktopSize()
-	if w > 0 && h > 0 {
-		setCursorPixel(int(math.Round(x01*float64(w-1))), int(math.Round(y01*float64(h-1))))
-	}
+	mouseInput(int32(math.Round(clamp01(x01)*65535)),
+		int32(math.Round(clamp01(y01)*65535)), 0,
+		mouseMoveFlag|mouseAbsoluteFlag)
 }
 
 // desktopSize 主显示器像素尺寸（捕获 output_idx=0 即主屏）。
@@ -107,7 +111,8 @@ func injectMouseMoveRel(dx, dy int) {
 	}
 	nx := min(max(int(pt.x)+dx, 0), dw-1)
 	ny := min(max(int(pt.y)+dy, 0), dh-1)
-	setCursorPixel(nx, ny)
+	injectMouseMove(float64(nx)/float64(max(1, dw-1)),
+		float64(ny)/float64(max(1, dh-1)))
 }
 
 func injectMouseButton(button string, down bool) {

@@ -173,8 +173,8 @@ func findFFmpeg(cfg Config) string {
 
 func encoderArgs(enc string, p StreamParams) []string {
 	br := fmt.Sprintf("%dk", p.BitrateKbps)
-	buf := fmt.Sprintf("%dk", max(250, p.BitrateKbps/4)) // VBV 收紧，限制关键帧体积
-	gop := fmt.Sprintf("%d", p.FPS)                      // 1 秒一个自然关键帧，丢帧靠它恢复，不重启管线
+	buf := fmt.Sprintf("%dk", max(250, p.BitrateKbps/2)) // VBV 给足半秒，打开窗口大画面变化时关键帧/大 P 帧不被饿出拖影
+	gop := fmt.Sprintf("%d", max(15, p.FPS/2))           // 0.5 秒一个自然关键帧，残影最长挂半秒
 	common := []string{"-b:v", br, "-maxrate", br, "-bufsize", buf,
 		"-g", gop, "-bf", "0", "-refs", "1", "-profile:v", "high"}
 	switch enc {
@@ -451,20 +451,20 @@ func (s *StreamManager) runVideoOnce(ctx context.Context, ffmpeg, enc, capture s
 	return nil
 }
 
-// RequestIDR：不再为每个丢帧重启 ffmpeg 管线（重启有数百毫秒空窗+超大关键帧
-// 突发，正是每秒丢帧的恶性循环）。GOP 已设为 1 秒，自然关键帧很快到来；
-// 只有长时间没出关键帧（管线疑似卡住）才重启，且 5 秒节流合并请求。
+// RequestIDR：手机报丢帧就尽快重启管线出 IDR 清残影。旧逻辑「关键帧
+// 1.2 秒内出过就忽略」把请求全挡掉，打开窗口时的拖影要挂到下一自然
+// 关键帧。现在只留 700ms 节流防重启风暴，关键帧刚出 250ms 内才忽略。
 func (s *StreamManager) RequestIDR() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.running || time.Since(s.lastIDR) < 2*time.Second {
+	if !s.running || time.Since(s.lastIDR) < 700*time.Millisecond {
 		return
 	}
-	if !s.lastKeyframe.IsZero() && time.Since(s.lastKeyframe) < 1200*time.Millisecond {
-		return // GOP 1 秒自然关键帧马上到，忽略；超时未到说明管线异常，重启
+	if !s.lastKeyframe.IsZero() && time.Since(s.lastKeyframe) < 250*time.Millisecond {
+		return // 关键帧刚出，残影已清，不必重启
 	}
 	s.lastIDR = time.Now()
-	log.Printf("长时间无关键帧，重启视频管线请求 IDR")
+	log.Printf("手机报丢帧，重启视频管线请求 IDR 清残影")
 	if s.videoCancel != nil {
 		s.videoCancel()
 	}

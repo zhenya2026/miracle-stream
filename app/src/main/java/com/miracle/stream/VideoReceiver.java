@@ -83,6 +83,7 @@ final class VideoReceiver {
     /** 已组齐但等前序帧（NACK 重传中）的帧，有序交付防 P 帧引用丢失帧拖影。 */
     private final Map<Long, FrameAsm> ready = new HashMap<>();
     private InetAddress hostAddr;
+    private long lossNotifiedFor = Long.MIN_VALUE; // 已为哪个缺口报过丢帧（防重复要 IDR）
     volatile long nackSent;
     volatile long nackRecovered;
 
@@ -409,13 +410,38 @@ final class VideoReceiver {
                 if (oldest == null || f.readyAtMs < oldest.readyAtMs) oldest = f;
             }
             long waited = System.currentTimeMillis() - oldest.readyAtMs;
+            long gap = haveDelivered
+                    ? frameDiff(oldest.frameId, lastDeliveredFrame) - 1 : 0;
+            if (gap > 0 && !oldest.keyframe) {
+                // 缺口后的 P 帧引用丢失帧，喂给解码器就是打开窗口时的残影。
+                // 先报丢帧要 IDR，宁可短暂冻结最后一帧好画面，等关键帧
+                // （自然 GOP 0.5 秒或主机重启管线）到了直接跳过去交付；
+                // 500ms 还等不到才交付 P 帧兜底，防永久冻结。
+                if (waited >= 60 && lossNotifiedFor != oldest.frameId) {
+                    lossNotifiedFor = oldest.frameId;
+                    logDrop("帧号跳变丢 " + gap + " 帧（NACK 未恢复），等关键帧清残影");
+                    callback.onLoss();
+                }
+                FrameAsm key = null;
+                for (FrameAsm f : ready.values()) {
+                    if (f.keyframe && (key == null
+                            || frameDiff(f.frameId, key.frameId) < 0)) key = f;
+                }
+                if (key != null) {
+                    framesDropped += frameDiff(key.frameId, lastDeliveredFrame) - 1;
+                    ready.remove(key.frameId);
+                    deliver(key); // pruneOlderThan 会清掉缺口后的坏 P 帧
+                    continue;
+                }
+                if (waited < 500) break; // 等关键帧，不交付坏 P 帧
+            }
             if (oldest.keyframe || waited >= 60) {
-                long gap = haveDelivered
-                        ? frameDiff(oldest.frameId, lastDeliveredFrame) - 1 : 0;
                 if (gap > 0) {
                     framesDropped += gap;
-                    logDrop("帧号跳变丢 " + gap + " 帧（NACK 未恢复），请求 IDR");
-                    callback.onLoss();
+                    if (lossNotifiedFor != oldest.frameId) {
+                        logDrop("帧号跳变丢 " + gap + " 帧（NACK 未恢复），请求 IDR");
+                        callback.onLoss();
+                    }
                 }
                 ready.remove(oldest.frameId);
                 deliver(oldest);
@@ -432,8 +458,8 @@ final class VideoReceiver {
         for (FrameAsm f : pending.values()) {
             if (f.received >= f.frags.length || f.nackCount >= 5) continue;
             if (haveDelivered && frameDiff(f.frameId, lastDeliveredFrame) <= 0) continue;
-            // 首帧组装中先等分片自然到齐（同帧分片间隔极短），20ms 后仍缺才要
-            long dueAfter = f.nackCount == 0 ? 20 : 40;
+            // 首帧组装中先等分片自然到齐（同帧分片间隔极短），8ms 后仍缺就要
+            long dueAfter = f.nackCount == 0 ? 8 : 25;
             long base = f.nackCount == 0 ? f.firstSeenMs : f.lastNackMs;
             if (now - base < dueAfter) continue;
             sendNack(f);

@@ -1799,12 +1799,9 @@ public class StreamActivity extends Activity {
 
     private void sendPointer() {
         lastMoveSentMs = android.os.SystemClock.uptimeMillis();
-        // The captured desktop already includes its own cursor. Only draw the
-        // prediction while input is in flight, so two arrows never linger.
-        cursorView.setVisibility(View.VISIBLE);
-        cursorView.invalidate();
-        handler.removeCallbacks(hidePrediction);
-        handler.postDelayed(hidePrediction, 180);
+        // 只显示电脑真实光标：主机 SendInput 移动真实光标，抓屏 draw_mouse=1
+        // 把真实光标画进画面。手机不再叠加预测箭头，避免双光标/假鼠标感。
+        cursorView.setVisibility(View.INVISIBLE);
         session.mouseMoveAbs(pointer.wireX(), pointer.wireY(),
                 PointerPosition.UNITS, PointerPosition.UNITS);
     }
