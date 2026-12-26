@@ -700,13 +700,19 @@ final class GamepadOverlay extends View {
             float x = cx(c), y = cy(c), r = radiusOf(c);
             switch (c.kind) {
                 case STICK: {
+                    // 长方形浮雕摇杆座（不用圆形）：投影 + 面 + 描边
                     paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(Color.argb(scaledAlpha(90), 0, 0, 0));
+                    canvas.drawRoundRect(x - r, y - r + r * 0.08f, x + r, y + r + r * 0.08f,
+                            r * 0.22f, r * 0.22f, paint);
                     paint.setColor(Color.argb(scaledAlpha(70), 255, 255, 255));
-                    canvas.drawCircle(x, y, r, paint);
+                    canvas.drawRoundRect(x - r, y - r, x + r, y + r,
+                            r * 0.22f, r * 0.22f, paint);
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(2f);
                     paint.setColor(Color.argb(scaledAlpha(160), 255, 255, 255));
-                    canvas.drawCircle(x, y, r, paint);
+                    canvas.drawRoundRect(x - r, y - r, x + r, y + r,
+                            r * 0.22f, r * 0.22f, paint);
                     float kx = x + c.knobX * r * 0.62f;
                     float ky = y + c.knobY * r * 0.62f;
                     drawButtonFace(canvas, kx, ky, r * 0.42f,
@@ -720,18 +726,18 @@ final class GamepadOverlay extends View {
                     paint.setStyle(Paint.Style.FILL);
                     paint.setColor(Color.argb(scaledAlpha(80), 255, 255, 255));
                     canvas.drawRoundRect(x - r * 0.85f, y - r, x + r * 0.85f, y + r,
-                            r * 0.5f, r * 0.5f, paint);
+                            r * 0.18f, r * 0.18f, paint);
                     if (c.value > 0f) {
                         paint.setColor(withAlpha(accentOf(c), scaledAlpha(210)));
                         float top = y + r - 2f * r * c.value;
                         canvas.drawRoundRect(x - r * 0.85f, top, x + r * 0.85f, y + r,
-                                r * 0.5f, r * 0.5f, paint);
+                                r * 0.18f, r * 0.18f, paint);
                     }
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(2f);
                     paint.setColor(Color.argb(scaledAlpha(170), 255, 255, 255));
                     canvas.drawRoundRect(x - r * 0.85f, y - r, x + r * 0.85f, y + r,
-                            r * 0.5f, r * 0.5f, paint);
+                            r * 0.18f, r * 0.18f, paint);
                     drawLabel(canvas, c.label, x, y, r * 0.7f);
                     break;
                 }
@@ -744,7 +750,8 @@ final class GamepadOverlay extends View {
                     paint.setColor(editMode
                             ? Color.argb(230, 255, 200, 60)
                             : withAlpha(accentOf(c), scaledAlpha(190)));
-                    canvas.drawCircle(x, y, r, paint);
+                    canvas.drawRoundRect(x - r, y - r, x + r, y + r,
+                            r * 0.28f, r * 0.28f, paint);
                     if (!c.pressed && isFaceButton(c)) {
                         paint.setStyle(Paint.Style.FILL);
                         paint.setColor(withAlpha(accentOf(c),
@@ -764,29 +771,34 @@ final class GamepadOverlay extends View {
     }
 
     /**
-     * 好看的按钮面：底部投影（深度越大投影越深）+ 主色圆 + 顶部高光，
-     * 按下时高光减弱、整体下沉，模拟真实按键。透明度设置统一缩放。
+     * 长方形浮雕按钮面：底部投影（深度越大投影越深）+ 主色长方形 + 顶部高光条，
+     * 按下时高光减弱、整体下沉，模拟真实按键。不用圆形。透明度设置统一缩放。
      */
     private void drawButtonFace(Canvas canvas, float x, float y, float r,
                                 int baseColor, boolean pressed) {
         float depthPx = r * 0.16f * btnDepth;
         float sink = pressed ? depthPx * 0.7f : 0f;
+        float rad = r * 0.28f;
         // 投影
         if (btnDepth > 0.02f) {
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(Color.argb(scaledAlpha(pressed ? 60 : 110), 0, 0, 0));
-            canvas.drawCircle(x, y + depthPx, r, paint);
+            canvas.drawRoundRect(x - r, y - r + depthPx, x + r, y + r + depthPx,
+                    rad, rad, paint);
         }
         // 主色（按下时略暗）
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(withAlpha(pressed ? shade(baseColor, 0.82f) : baseColor,
                 scaledAlpha(pressed ? 235 : 200)));
-        canvas.drawCircle(x, y + sink, r, paint);
-        // 顶部高光（立体感来源，深度越大越亮）
+        canvas.drawRoundRect(x - r, y - r + sink, x + r, y + r + sink,
+                rad, rad, paint);
+        // 顶部高光条（浮雕立体感来源，深度越大越亮）
         if (btnDepth > 0.02f) {
             int hiAlpha = scaledAlpha(Math.round((pressed ? 40 : 90) * btnDepth));
             paint.setColor(Color.argb(hiAlpha, 255, 255, 255));
-            canvas.drawCircle(x - r * 0.28f, y + sink - r * 0.34f, r * 0.52f, paint);
+            canvas.drawRoundRect(x - r * 0.82f, y - r * 0.86f + sink,
+                    x + r * 0.82f, y - r * 0.30f + sink,
+                    rad * 0.7f, rad * 0.7f, paint);
         }
     }
 
@@ -800,8 +812,12 @@ final class GamepadOverlay extends View {
         float w = getWidth(), h = getHeight();
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(Color.argb(190, 22, 110, 62));
+        paint.setColor(Color.argb(110, 0, 0, 0));
+        canvas.drawRoundRect(cx - w * 0.085f, cy - h * 0.04f + h * 0.006f,
+                cx + w * 0.085f, cy + h * 0.04f + h * 0.006f, h * 0.012f, h * 0.012f, paint);
+        paint.setColor(Color.argb(210, 34, 150, 84));
         canvas.drawRoundRect(cx - w * 0.085f, cy - h * 0.04f,
-                cx + w * 0.085f, cy + h * 0.04f, h * 0.04f, h * 0.04f, paint);
+                cx + w * 0.085f, cy + h * 0.04f, h * 0.012f, h * 0.012f, paint);
         paint.setColor(Color.WHITE);
         paint.setTextSize(h * 0.034f);
         paint.setTextAlign(Paint.Align.CENTER);

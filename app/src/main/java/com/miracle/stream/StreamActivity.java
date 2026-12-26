@@ -68,25 +68,23 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * 串流页：全屏横屏 SurfaceView + MediaCodec H.264 硬解低延迟。双模式共用本页：
- * 自研（StreamSession）与星核（GsStreamSession）都走 {@link StreamControl} 接口，
- * EXTRA_MODE="gs" 为星核。星核模式下麦克风、文件传输、剪贴板、
- * 配对口令、远程关机/重启、声音不可用（菜单按钮带 ，点了弹说明不执行假动作）。
+ * 串流页：全屏横屏 SurfaceView + MediaCodec H.264 硬解低延迟，只连自研主机
+ * （StreamSession，走 {@link StreamControl} 接口）。
+ * 切出应用再回来（宽限期内）重建 Surface/解码器并请求关键帧恢复画面，不黑屏。
  * 分辨率读 stream/width,height（intent extra 优先，默认 2340x1080）完整等比显示不裁切不变形；
  * 单菜单一体：右上角悬浮按钮打开右侧半屏抽屉（快捷操作在面板顶部），点空白关闭；
  * 性能叠加（fps/码率/丢帧）由 stream/perfOverlay 控制；stream/viewOnly 观看模式禁用全部输入发送；
- * 画中画小窗时切后台不断开，非画中画切后台（onPause）立即断开防发热。
+ * 画中画小窗时切后台不断开，非画中画切后台 5 秒宽限后断开防发热。
+ * 菜单/按钮/开关全部长方形浮雕阴影（小圆角、渐变、投影），不用圆形/胶囊。
  */
 public class StreamActivity extends Activity {
     static final String EXTRA_HOST = "host";
     static final String EXTRA_SESSION_URL = "sessionUrl"; // 旧参数保留兼容，新代码用 EXTRA_PAIRING_CODE
     static final String EXTRA_PAIRING_CODE = "pairingCode"; // 电脑主机程序显示的配对口令，鉴权用
-    static final String EXTRA_RIKEY_HEX = "rikeyHex";
     static final String EXTRA_APP_TITLE = "appTitle";
     static final String EXTRA_FPS = "fps";
     static final String EXTRA_BITRATE = "bitrateKbps";
     static final String EXTRA_REMOTE = "remote"; // true=5G/外网直连，false=局域网
-    static final String EXTRA_MODE = "mode"; // "gs"=星核，"miracle"/缺省=自研主机
     static final String EXTRA_WIDTH = "width"; // 可选：本次串流宽，优先于 prefs stream/width
     static final String EXTRA_HEIGHT = "height"; // 可选：本次串流高，优先于 prefs stream/height
 
@@ -138,7 +136,7 @@ public class StreamActivity extends Activity {
     private Button swapABButton;
 
     private StreamControl session;
-    private boolean gsMode; // true=星核模式
+    private boolean wasBackground; // 切出过应用：回来时重建解码恢复画面
     private String appTitle = "";
     private volatile boolean sessionStarted;
     private volatile boolean finishingSession;
@@ -248,10 +246,8 @@ public class StreamActivity extends Activity {
         host = getIntent().getStringExtra(EXTRA_HOST);
         if (host == null) host = "";
         remote = getIntent().getBooleanExtra(EXTRA_REMOTE, false);
-        gsMode = "gs".equals(getIntent().getStringExtra(EXTRA_MODE));
         String sessionUrl = getIntent().getStringExtra(EXTRA_SESSION_URL);
         String pairingCode = getIntent().getStringExtra(EXTRA_PAIRING_CODE);
-        String riKeyHex = getIntent().getStringExtra(EXTRA_RIKEY_HEX);
         appTitle = getIntent().getStringExtra(EXTRA_APP_TITLE);
         if (appTitle == null) appTitle = "";
         SharedPreferences prefs = getSharedPreferences("stream", MODE_PRIVATE);
@@ -288,16 +284,36 @@ public class StreamActivity extends Activity {
             public void surfaceCreated(SurfaceHolder holder) {
                 synchronized (codecLock) {
                     surface = holder.getSurface();
-                    surfaceReady = true;
+                    surfaceReady = surface != null && surface.isValid();
                     maybeCreateCodecLocked();
                     feedPendingLocked();
                 }
                 appendLog("Surface 就绪");
+                // 切回来 Surface 重建：主动要关键帧，画面尽快恢复不黑屏
+                if (wasBackground && session != null) {
+                    session.requestIdrThrottled();
+                }
             }
 
             @Override
             public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
                 appendLog("Surface 尺寸 " + w + "x" + h);
+                // 切回前台时 Surface 可能已换新但没走 destroyed/created：
+                // 发现 Surface 变了或失效就重建解码器，防黑屏
+                synchronized (codecLock) {
+                    Surface cur = holder.getSurface();
+                    if (cur != surface || cur == null || !cur.isValid()) {
+                        surface = cur;
+                        surfaceReady = cur != null && cur.isValid();
+                        releaseCodecLocked();
+                        awaitingIdr = true;
+                        pendingFrame = null;
+                        maybeCreateCodecLocked();
+                    }
+                }
+                if (wasBackground && session != null) {
+                    session.requestIdrThrottled();
+                }
             }
 
             @Override
@@ -405,7 +421,7 @@ public class StreamActivity extends Activity {
         GradientDrawable menuBg = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{Color.argb(175, 42, 50, 66), Color.argb(175, 20, 26, 38)});
-        float corner = dp(20);
+        float corner = dp(6); // 长方形小圆角，不用大圆角
         // 圆角顺序：左上、右上、右下、左下（每角 x/y）；贴右边缘的两角为直角
         menuBg.setCornerRadii(new float[]{corner, corner, 0, 0, 0, 0, corner, corner});
         menuBg.setStroke(dp(1), Color.argb(66, 255, 255, 255));
@@ -515,12 +531,10 @@ public class StreamActivity extends Activity {
         opPage.addView(listRow("⊞", overlayButton("展示所有窗口", v -> shortcut(0x09, 8, "所有窗口 Win+Tab"))));
         opPage.addView(listRow("☰", overlayButton("任务管理器", v -> shortcut(0x1B, 3, "任务管理器 Ctrl+Shift+Esc"))));
         opPage.addView(listRow("⚿", overlayButton("锁定桌面", v -> shortcut(0x4C, 8, "锁定桌面 Win+L"))));
-        opPage.addView(listRow("↻", overlayButton(gsMode ? "重新启动计算机（星核不支持）" : "重新启动计算机", v -> {
-            if (gsUnsupported("重新启动计算机")) return;
+        opPage.addView(listRow("↻", overlayButton("重新启动计算机", v -> {
             setMenuVisible(false); confirmPower("restart", "重新启动计算机");
         })));
-        opPage.addView(listRow("⏻", overlayButton(gsMode ? "关闭计算机（星核不支持）" : "关闭计算机", v -> {
-            if (gsUnsupported("关闭计算机")) return;
+        opPage.addView(listRow("⏻", overlayButton("关闭计算机", v -> {
             setMenuVisible(false); confirmPower("shutdown", "关闭计算机");
         })));
 
@@ -743,12 +757,10 @@ public class StreamActivity extends Activity {
         });
         devRow3.addView(mouseSpeedButton);
         soundButton = overlayButton("", v -> {
-            if (gsUnsupported("声音")) return;
             toggleMuted(); pokeMenu();
         });
         devRow3.addView(soundButton);
         micButton = overlayButton("", v -> {
-            if (gsUnsupported("麦克风")) return;
             toggleMic(); pokeMenu();
         });
         devRow3.addView(micButton);
@@ -794,8 +806,7 @@ public class StreamActivity extends Activity {
         equalizeRow(secRow1);
         secPage.addView(secRow1);
         LinearLayout secRow2 = menuRow();
-        displayButton = overlayButton(gsMode ? "隐私息屏" : "", v -> {
-            if (gsUnsupported("隐私息屏")) return;
+        displayButton = overlayButton("", v -> {
             if (viewOnly) {
                 Toast.makeText(this, "观看模式下无法控制计算机，请先退出观看模式",
                         Toast.LENGTH_SHORT).show();
@@ -813,7 +824,6 @@ public class StreamActivity extends Activity {
         });
         secRow2.addView(displayButton);
         clipboardButton = overlayButton("", v -> {
-            if (gsUnsupported("剪贴板")) return;
             setMenuVisible(false); showClipboardDialog();
         });
         secRow2.addView(clipboardButton);
@@ -831,12 +841,10 @@ public class StreamActivity extends Activity {
         LinearLayout morePage = tabPages[4];
         morePage.addView(menuGroupLabel("更多"));
         LinearLayout moreRow = menuRow();
-        moreRow.addView(overlayButton(gsMode ? "文件传输" : "文件传输", v -> {
-            if (gsUnsupported("文件传输")) return;
+        moreRow.addView(overlayButton("文件传输", v -> {
             setMenuVisible(false); showFileDialog();
         }));
-        moreRow.addView(overlayButton(gsMode ? "配对码" : "配对码", v -> {
-            if (gsUnsupported("配对码")) return;
+        moreRow.addView(overlayButton("配对码", v -> {
             setMenuVisible(false); showTokenDialog();
         }));
         moreRow.addView(overlayButton("诊断日志", v -> {
@@ -886,15 +894,17 @@ public class StreamActivity extends Activity {
         floatButton.setAllCaps(false);
         GradientDrawable floatBg = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{Color.argb(120, 52, 62, 80), Color.argb(120, 28, 36, 50)});
-        floatBg.setCornerRadius(dp(14));
-        floatBg.setStroke(dp(1), Color.argb(66, 255, 255, 255));
+                new int[]{Color.argb(200, 71, 85, 105), Color.argb(200, 30, 41, 59)});
+        floatBg.setCornerRadius(dp(6)); // 长方形浮雕，不用圆形
+        floatBg.setStroke(dp(1), Color.argb(120, 255, 255, 255));
         floatButton.setBackground(floatBg);
+        floatButton.setElevation(dp(6));
+        floatButton.setStateListAnimator(null);
         floatButton.setPadding(0, 0, 0, 0);
         floatButton.setVisibility(View.GONE);
         floatButton.setOnClickListener(v -> setMenuVisible(true));
         floatButton.setContentDescription("打开操作面板");
-        FrameLayout.LayoutParams floatLp = new FrameLayout.LayoutParams(dp(44), dp(44),
+        FrameLayout.LayoutParams floatLp = new FrameLayout.LayoutParams(dp(56), dp(44),
                 Gravity.TOP | Gravity.END);
         floatLp.topMargin = dp(10);
         floatLp.rightMargin = dp(10);
@@ -906,7 +916,7 @@ public class StreamActivity extends Activity {
         perfOverlayView.setTextSize(12);
         GradientDrawable perfBg = new GradientDrawable();
         perfBg.setColor(Color.argb(120, 10, 16, 22));
-        perfBg.setCornerRadius(dp(10));
+        perfBg.setCornerRadius(dp(4));
         perfOverlayView.setBackground(perfBg);
         perfOverlayView.setPadding(dp(10), dp(5), dp(10), dp(5));
         perfOverlayView.setVisibility(View.GONE);
@@ -922,7 +932,7 @@ public class StreamActivity extends Activity {
         logPanel.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable logBg = new GradientDrawable();
         logBg.setColor(Color.argb(230, 14, 20, 29));
-        logBg.setCornerRadius(dp(20));
+        logBg.setCornerRadius(dp(6));
         logBg.setStroke(dp(1), Color.argb(100, 90, 110, 140));
         logPanel.setBackground(logBg);
         logPanel.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -965,16 +975,13 @@ public class StreamActivity extends Activity {
                     Toast.LENGTH_LONG).show();
         }
         if (remote) appendLog("远程直连主机 " + host + "（5G/外网）");
-        if (clipboardAuto && !gsMode) startClipboardPoll(); // 星核无剪贴板通道，不轮询
+        if (clipboardAuto) startClipboardPoll();
         pokeMenu(); // 菜单先显示，不自动隐藏，手动收起
         surfaceView.setOnTouchListener(this::onStreamTouch);
 
-        // 自研：配对口令 EXTRA_PAIRING_CODE 优先，旧 sessionUrl/已存口令兜底，没有口令鉴权必被拒。
-        // 星核：不要求配对口令，sessionUrl 是 launch 下发的 rtspenc 地址，riKeyHex 解 hex 传入。
+        // 配对口令 EXTRA_PAIRING_CODE 优先，旧 sessionUrl/已存口令兜底，没有口令鉴权必被拒。
         String effectiveSessionUrl;
-        if (gsMode) {
-            effectiveSessionUrl = sessionUrl;
-        } else if (pairingCode != null && !pairingCode.isEmpty()) {
+        if (pairingCode != null && !pairingCode.isEmpty()) {
             effectiveSessionUrl = pairingCode;
         } else if (sessionUrl != null && !sessionUrl.isEmpty()) {
             effectiveSessionUrl = sessionUrl;
@@ -984,14 +991,13 @@ public class StreamActivity extends Activity {
         }
         if (host.isEmpty() || effectiveSessionUrl == null || effectiveSessionUrl.isEmpty()) {
             sessionStatus = "启动参数缺失，无法开始串流";
-            appendLog("启动参数缺失 host=" + host + (gsMode
-                    ? " 星核 sessionUrl 为空" : " 配对口令为空"));
+            appendLog("启动参数缺失 host=" + host + " 配对口令为空");
             return;
         }
 
         sessionFps = getIntent().getIntExtra(EXTRA_FPS, 60);
         sessionBitrateKbps = getIntent().getIntExtra(EXTRA_BITRATE, 14000);
-        appendLog((gsMode ? "星核模式" : "自研模式") + "串流 请求画面=" + WIDTH + "x" + HEIGHT
+        appendLog("串流 请求画面=" + WIDTH + "x" + HEIGHT
                 + "x" + sessionFps + " 码率=" + sessionBitrateKbps + "Kbps"
                 + (viewOnly ? " 观看模式" : "") + (lowLatency ? " 低延迟解码" : " 普通解码"));
         StreamControl.Callback callback = new StreamControl.Callback() {
@@ -1033,12 +1039,8 @@ public class StreamActivity extends Activity {
                 });
             }
         };
-        session = gsMode
-                ? new GsStreamSession(getFilesDir(), host, effectiveSessionUrl,
-                        Probe.unhex(riKeyHex), this::appendLog, callback,
-                        sessionFps, sessionBitrateKbps)
-                : new StreamSession(host, effectiveSessionUrl, WIDTH, HEIGHT,
-                        this::appendLog, callback, sessionFps, sessionBitrateKbps);
+        session = new StreamSession(host, effectiveSessionUrl, WIDTH, HEIGHT,
+                this::appendLog, callback, sessionFps, sessionBitrateKbps);
 
         if (session instanceof StreamSession) {
             // 计算机上报前台游戏 -> 按游戏自动切手柄布局（样式+键位位置）
@@ -1065,7 +1067,7 @@ public class StreamActivity extends Activity {
                 });
             });
         }
-        session.setMuted(!gsMode && muted); // 星核声音开关不可用，别让存档静音把声音关死
+        session.setMuted(muted);
         sessionStarted = true;
         lastStatsMs = System.currentTimeMillis();
         handler.postDelayed(statsRunnable, 500);
@@ -1117,6 +1119,38 @@ public class StreamActivity extends Activity {
         super.onResume();
         handler.removeCallbacks(backgroundDisconnect);
         hideSystemBars();
+        if (wasBackground && sessionStarted && !finishingSession) {
+            // 切出再回来黑屏修复：宽限期内连接还在，但 Surface/解码器可能已失效
+            //（渲染到死 Surface 或输出线程已停）。强制重建解码器并请求关键帧，
+            // 不等下一帧自然关键帧干等黑屏。
+            wasBackground = false;
+            appendLog("回到前台，重建解码器并请求关键帧恢复画面");
+            synchronized (codecLock) {
+                Surface cur = surfaceView != null
+                        ? surfaceView.getHolder().getSurface() : null;
+                if (cur != null && cur.isValid()) {
+                    surface = cur;
+                    surfaceReady = true;
+                }
+                releaseCodecLocked();
+                awaitingIdr = true;
+                pendingFrame = null;
+                firstRendered = false;
+                maybeCreateCodecLocked();
+            }
+            if (session != null) session.requestIdrThrottled();
+            // 兜底：1.5 秒后还没出画，再要一次关键帧（节流已过）
+            handler.postDelayed(() -> {
+                if (!finishingSession && sessionStarted && !firstRendered
+                        && session != null) {
+                    appendLog("恢复画面兜底：再次请求关键帧");
+                    synchronized (codecLock) {
+                        if (codec == null) maybeCreateCodecLocked();
+                    }
+                    session.requestIdrThrottled();
+                }
+            }, 1500);
+        }
     }
 
     @Override
@@ -1129,6 +1163,7 @@ public class StreamActivity extends Activity {
             return;
         }
         if (!isFinishing() && sessionStarted) {
+            wasBackground = true; // 回来时 onResume 重建解码恢复画面
             if (pickingFile) {
                 appendLog("正在选择文件，保持串流连接");
                 return;
@@ -1331,7 +1366,12 @@ public class StreamActivity extends Activity {
             codec.queueInputBuffer(index, 0, annexB.length, ptsUs, 0);
             fedFrames++;
         } catch (Exception e) {
-            appendLog("喂帧异常: " + e);
+            appendLog("喂帧异常: " + e + "，重建解码器恢复画面");
+            releaseCodecLocked();
+            awaitingIdr = true;
+            pendingFrame = null;
+            maybeCreateCodecLocked();
+            if (session != null) session.requestIdrThrottled();
         }
     }
 
@@ -1412,6 +1452,20 @@ public class StreamActivity extends Activity {
                     break;
                 }
             }
+            // 输出线程意外结束（非主动释放）：标记需重建，下次喂帧/回前台时恢复
+            if (outputRunning && !finishingSession) {
+                appendLog("解码输出线程结束，等待重建解码器");
+                handler.post(() -> {
+                    synchronized (codecLock) {
+                        if (codec == activeCodec) {
+                            releaseCodecLocked();
+                            awaitingIdr = true;
+                            maybeCreateCodecLocked();
+                        }
+                    }
+                    if (session != null) session.requestIdrThrottled();
+                });
+            }
         }, "codec-output");
         outputThread.setDaemon(true);
         outputThread.start();
@@ -1469,7 +1523,7 @@ public class StreamActivity extends Activity {
     //   长按约0.5秒后滑动=按住左键拖拽（双击后按住滑动同样拖拽）；双指上下滑动=滚轮；
     //   三指轻点=呼出/收起键盘。
     // 触摸屏模式：点哪光标到哪并左键；点住滑动=拖拽；长按=右键；双指滑动=滚轮；三指轻点=键盘。
-    // 双模式（自研/星核）共用本状态机，走 StreamControl 接口。
+    // 输入状态机，走 StreamControl 接口。
     private float lastX, lastY, downX, downY;
     private long downMs;
     private boolean movedFar;
@@ -1810,16 +1864,6 @@ public class StreamActivity extends Activity {
 
     // ---------- 输入模式 / 声音 ----------
 
-    /** 星核模式不支持的功能：弹说明、不执行假动作。返回 true 表示已拦截。 */
-    private boolean gsUnsupported(String feature) {
-        if (!gsMode) return false;
-        Toast.makeText(this, "星核模式不支持" + feature + "，请连接奇迹串流主机使用",
-                Toast.LENGTH_LONG).show();
-        appendLog("星核模式不支持" + feature + "（需连接奇迹串流主机）");
-        pokeMenu();
-        return true;
-    }
-
     private void setInputMode(int mode) {
         if (gamepadOverlay != null && inputMode == MODE_GAMEPAD && mode != MODE_GAMEPAD) {
             gamepadOverlay.setEditMode(false);
@@ -1854,18 +1898,31 @@ public class StreamActivity extends Activity {
     }
 
     /**
-     * iOS 毛玻璃按钮背景：方正小圆角（12dp）、半透明白叠层、细白描边。
-     * 选中=iOS 蓝半透明，未选中=白玻璃（模式/页签/帧率/画质/分辨率共用）。
+     * 长方形浮雕按钮背景：小圆角（5dp，不是圆形/胶囊）+ 上亮下暗渐变 + 描边，
+     * 配 elevation 投影。选中=蓝色浮雕，未选中=深色玻璃浮雕
+     *（模式/页签/帧率/画质/分辨率/列表行共用）。
      */
     private GradientDrawable frostedBg(boolean selected) {
         GradientDrawable chip = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 selected
-                        ? new int[]{Color.argb(222, 20, 140, 255), Color.argb(222, 0, 112, 235)}
-                        : new int[]{Color.argb(66, 255, 255, 255), Color.argb(38, 255, 255, 255)});
-        chip.setCornerRadius(dp(12));
-        chip.setStroke(dp(1), Color.argb(selected ? 96 : 58, 255, 255, 255));
+                        ? new int[]{Color.argb(235, 56, 150, 255), Color.argb(235, 0, 102, 220)}
+                        : new int[]{Color.argb(110, 255, 255, 255), Color.argb(48, 255, 255, 255)});
+        chip.setCornerRadius(dp(5));
+        chip.setStroke(dp(1), Color.argb(selected ? 140 : 90, 255, 255, 255));
         return chip;
+    }
+
+    /** 长方形开关背景（替代圆形/胶囊 Switch）：开=绿色浮雕，关=灰色凹陷。 */
+    private GradientDrawable switchBg(boolean checked) {
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                checked
+                        ? new int[]{Color.rgb(74, 222, 128), Color.rgb(22, 163, 74)}
+                        : new int[]{Color.argb(90, 100, 116, 139), Color.argb(70, 71, 85, 105)});
+        bg.setCornerRadius(dp(4));
+        bg.setStroke(dp(1), Color.argb(120, 255, 255, 255));
+        return bg;
     }
 
     private void setChipSelected(Button b, boolean selected) {
@@ -1874,7 +1931,7 @@ public class StreamActivity extends Activity {
     }
 
     private void refreshMenuLabels() {
-        String mark = gsMode ? "（星核不支持）" : ""; // 星核不支持项带 ，点了弹说明
+        String mark = "";
         if (soundButton != null) soundButton.setText((muted ? " 声音:关" : " 声音:开") + mark);
         if (micButton != null) micButton.setText((micOn ? " 麦克风:开" : " 麦克风:关") + mark);
         if (clipboardButton != null) {
@@ -1908,7 +1965,7 @@ public class StreamActivity extends Activity {
             remoteMuteButton.setText(remoteMuted ? " 电脑静音:开" : " 电脑静音:关");
             setChipSelected(remoteMuteButton, remoteMuted);
         }
-        if (displayButton != null && !gsMode) {
+        if (displayButton != null) {
             displayButton.setText(displayOff ? " 隐私息屏:开" : " 隐私息屏:关");
             setChipSelected(displayButton, displayOff);
         }
@@ -2610,7 +2667,7 @@ public class StreamActivity extends Activity {
     private final Runnable clipboardPollRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!clipboardAuto || finishingSession || gsMode || viewOnly) return;
+            if (!clipboardAuto || finishingSession || viewOnly) return;
             if (ensureHelperQuiet()) {
                 String local = readLocalClipboard();
                 if (local != null && !local.equals(lastSyncedClipboard)) {
@@ -2836,6 +2893,7 @@ public class StreamActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setBackground(frostedBg(false));
+        row.setElevation(dp(3)); // 浮雕投影
         row.setPadding(dp(12), dp(2), dp(10), dp(2));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
@@ -2851,16 +2909,22 @@ public class StreamActivity extends Activity {
         btn.setTextSize(15);
         row.addView(btn, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.MATCH_PARENT, 1f));
-        // 开关类行（标题含 开/关）右侧显示 iOS 风格开关，其余显示箭头
+        // 开关类行（标题含 开/关）右侧显示长方形浮雕开关，其余显示箭头
         String t = btn.getText() == null ? "" : btn.getText().toString();
         if (t.contains(":开") || t.contains(":关") || t.contains("观看模式")) {
-            android.widget.Switch sw = new android.widget.Switch(this);
-            sw.setChecked(t.contains(":开") || t.contains("退出观看"));
-            sw.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
-            sw.setTrackTintList(new android.content.res.ColorStateList(
-                    new int[][]{{android.R.attr.state_checked}, {}},
-                    new int[]{Color.rgb(52, 199, 89), Color.argb(90, 255, 255, 255)}));
-            sw.setOnCheckedChangeListener((v, checked) -> btn.performClick());
+            boolean checked = t.contains(":开") || t.contains("退出观看");
+            Button sw = new Button(this);
+            sw.setText(checked ? "开" : "关");
+            sw.setTextSize(13);
+            sw.setTextColor(Color.WHITE);
+            sw.setAllCaps(false);
+            sw.setMinWidth(0);
+            sw.setMinimumWidth(0);
+            sw.setBackground(switchBg(checked));
+            sw.setElevation(dp(3));
+            sw.setStateListAnimator(null);
+            sw.setPadding(dp(18), dp(4), dp(18), dp(4));
+            sw.setOnClickListener(v -> btn.performClick());
             btn.setTag(sw);
             row.addView(sw);
             return row;
@@ -2875,13 +2939,10 @@ public class StreamActivity extends Activity {
     }
 
     private void syncSwitch(Button b, boolean checked) {
-        if (b != null && b.getTag() instanceof android.widget.Switch) {
-            android.widget.Switch sw = (android.widget.Switch) b.getTag();
-            if (sw.isChecked() != checked) {
-                sw.setOnCheckedChangeListener(null);
-                sw.setChecked(checked);
-                sw.setOnCheckedChangeListener((v, c) -> b.performClick());
-            }
+        if (b != null && b.getTag() instanceof Button) {
+            Button sw = (Button) b.getTag();
+            sw.setText(checked ? "开" : "关");
+            sw.setBackground(switchBg(checked));
         }
     }
 
@@ -3134,7 +3195,7 @@ public class StreamActivity extends Activity {
         }
     }
 
-    /** 抽屉内按钮：iOS 毛玻璃、方正小圆角、13sp、单行，不再用大胶囊铺满。 */
+    /** 抽屉内按钮：长方形浮雕阴影、小圆角、13sp、单行，不用圆形/胶囊。 */
     private Button overlayButton(String text, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setText(text);
@@ -3148,7 +3209,7 @@ public class StreamActivity extends Activity {
         b.setMinimumHeight(0);
         b.setBackground(frostedBg(false));
         b.setStateListAnimator(null); // 去掉默认按压抬升，保持毛玻璃柔和阴影
-        b.setElevation(dp(2));
+        b.setElevation(dp(4));
         b.setPadding(dp(8), dp(6), dp(8), dp(6));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);

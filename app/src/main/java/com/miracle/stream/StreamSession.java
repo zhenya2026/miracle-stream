@@ -21,7 +21,7 @@ import java.util.concurrent.LinkedBlockingQueue;
  * 不堵输入通道。
  *
  * UI 回调接口与旧版一致。构造参数兼容旧调用：sessionUrl 可传配对口令本身，
- * 或 miracle://host:port?code=口令；riKey 已不用（保留参数免改调用方）。
+ * 或 miracle://host:port?code=口令。
  * 新代码建议用带 pairingCode/width/height 的构造。
  */
 final class StreamSession implements StreamControl {
@@ -93,12 +93,6 @@ final class StreamSession implements StreamControl {
     private long lastGamepadSentMs;
     private String lastGamepadJson;
 
-    /** 兼容旧调用方的构造：sessionUrl 传口令或 miracle://…?code=口令。 */
-    StreamSession(File filesDir, String host, String sessionUrl, byte[] riKey,
-                  Probe.Logger logger, StreamControl.Callback callback, int fps, int bitrateKbps) {
-        this(host, parseCode(sessionUrl), Protocol.DEFAULT_WIDTH,
-                Protocol.DEFAULT_HEIGHT, logger, callback, fps, bitrateKbps);
-    }
 
     StreamSession(String host, String pairingCode, int width, int height,
                   Probe.Logger logger, StreamControl.Callback callback, int fps, int bitrateKbps) {

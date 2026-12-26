@@ -1,6 +1,6 @@
 package com.miracle.stream;
 
-/** 双模式串流会话统一接口：自研协议与星核模式各一份实现。 */
+/** 串流会话接口：自研协议实现（StreamSession）。 */
 interface StreamControl {
     interface Callback {
         void onStatus(String status);

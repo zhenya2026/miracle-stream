@@ -17,7 +17,7 @@ import java.util.Properties;
 
 /**
  * 自研协议垫片：保留旧界面（MainActivity）用到的签名，内部全部走两端自研协议
- * （见 {@link Protocol} 与 host/PROTOCOL.md），不再连接星核/Sunshine。
+ * （见 {@link Protocol} 与 host/PROTOCOL.md）。
  *
  * <ul>
  *   <li>{@link #serverInfo()}：TCP 48990 连上读 hello（不鉴权、不消耗配对码），
@@ -70,14 +70,10 @@ final class Probe {
     static final class SessionParams {
         final String host;
         final String sessionUrl;
-        final byte[] riKey; // 自研协议不用，保留字段兼容旧界面
-        final int riKeyId;
 
-        SessionParams(String host, String sessionUrl, byte[] riKey, int riKeyId) {
+        SessionParams(String host, String sessionUrl) {
             this.host = host;
             this.sessionUrl = sessionUrl;
-            this.riKey = riKey;
-            this.riKeyId = riKeyId;
         }
     }
 
@@ -134,7 +130,7 @@ final class Probe {
         return !credential().isEmpty();
     }
 
-    // ---------- serverinfo：连上读 hello，不鉴权 ----------
+    // ---------- 主机信息：连上读 hello，不鉴权 ----------
 
     void serverInfo() throws Exception {
         try (Conn conn = connect()) {
@@ -199,7 +195,7 @@ final class Probe {
                 + "?code=" + cred;
         logger.log("会话参数已组好 appid=" + appId + " fps=" + fps
                 + " host=" + hostOnly() + ":" + controlPort());
-        return new SessionParams(host, sessionUrl, null, 0);
+        return new SessionParams(host, sessionUrl);
     }
 
     void cancel() throws Exception {
@@ -371,14 +367,6 @@ final class Probe {
         return sb.toString();
     }
 
-    static byte[] unhex(String s) {
-        if (s == null || s.length() % 2 != 0) return new byte[0];
-        byte[] out = new byte[s.length() / 2];
-        for (int i = 0; i < out.length; i++) {
-            out[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
-        }
-        return out;
-    }
 
     private static byte[] readAll(File file) throws IOException {
         try (FileInputStream in = new FileInputStream(file)) {

@@ -36,7 +36,6 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -56,8 +55,9 @@ import java.util.function.Supplier;
  * 文件传输/观看模式/终端/更多工具/快速启动），卡片上的「连接」按钮直接进桌面。
  * 远程协助：5G 直连 + 手动 IP。我的：分类设置（全部写 SharedPreferences
  * 真实生效）+ 诊断日志。
- * 双模式：自研主机（奇迹串流主机程序）与星核（Gs* 栈）同时扫描、各自出卡片，
- * 同一台电脑两张卡都显示；文件/关机等自研专属功能在星核详情标注不可用。
+ * 只连接自研主机（奇迹串流主机程序）；连接过的主机持久化保存，
+ * 打开应用立即显示卡片，不等扫描结果，扫描到在线时再更新为在线状态。
+ * 全部按钮/卡片为长方形浮雕阴影质感（小圆角、上下渐变、投影），不用圆形/胶囊。
  *
  * 两端自研协议端口（与 Protocol.java 对齐，改端口必须两端同步）：
  *   控制 TCP 48990：配对鉴权/输入/文件/剪贴板/麦克风/关机（与电脑小助手共用）。
@@ -92,11 +92,9 @@ public class MainActivity extends Activity {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Set<String> seenIps = new HashSet<>();
     private Probe probe;
-    private GsProbe gsProbe; // 星核探针，懒创建（首次连星核时）
     private HostScanner scanner;
-    private GsHostScanner gsScanner;
     private int scanGeneration; // 扫描代次：旧扫描的回调（停扫描触发的 onDone 等）一律忽略
-    private int pendingScans; // 本代还没结束的扫描器数（自研+星核=2）
+    private int pendingScans; // 本代还没结束的扫描器数（只剩自研扫描器=1）
     private int scanFoundTotal;
     private boolean scanCancelledAny;
     private volatile boolean busy;
@@ -113,8 +111,9 @@ public class MainActivity extends Activity {
     private int currentTab; // 0 我的设备 / 1 远程协助 / 2 我的
     private TextView statusView;
     private ProgressBar spinner;
-    private LinearLayout pinPanel;
-    private TextView pinView;
+    // 已连接主机卡片状态行（ip -> 状态文字）：扫描到在线时原地升级为在线
+    private final Map<String, TextView> hostStatusViews = new LinkedHashMap<>();
+    private final Map<String, TextView> hostNameViews = new LinkedHashMap<>();
     private LinearLayout hostList;
     private TextView emptyView;
     private Button rescanButton;
@@ -129,7 +128,7 @@ public class MainActivity extends Activity {
     // 设备详情当前设备
     private String detailIp = "";
     private String detailName = "";
-    private boolean detailGs;
+    private boolean detailRemote; // 详情设备是否为远程地址（域名/公网IP）
     // 文件传输进度弹窗
     private AlertDialog transferDialog;
     private TextView transferText;
@@ -166,11 +165,11 @@ public class MainActivity extends Activity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView logo = text("▶", 24, Color.WHITE, true);
         logo.setGravity(Gravity.CENTER);
-        GradientDrawable logoBg = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR, new int[]{BLUE, TEAL});
-        logoBg.setCornerRadius(dp(18));
+        GradientDrawable logoBg = embossedBg(Color.rgb(59, 130, 246),
+                Color.rgb(13, 116, 104), Color.rgb(30, 90, 180));
         logo.setBackground(logoBg);
-        header.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        logo.setElevation(dp(4));
+        header.addView(logo, new LinearLayout.LayoutParams(dp(64), dp(48)));
         LinearLayout headerTexts = new LinearLayout(this);
         headerTexts.setOrientation(LinearLayout.VERTICAL);
         headerTexts.setPadding(dp(14), 0, 0, 0);
@@ -183,8 +182,11 @@ public class MainActivity extends Activity {
         LinearLayout statusRow = new LinearLayout(this);
         statusRow.setOrientation(LinearLayout.HORIZONTAL);
         statusRow.setGravity(Gravity.CENTER_VERTICAL);
-        spinner = new ProgressBar(this);
-        statusRow.addView(spinner, new LinearLayout.LayoutParams(dp(26), dp(26)));
+        // 长方形进度条（不用圆形转圈）
+        spinner = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        spinner.setIndeterminate(true);
+        statusRow.addView(spinner, new LinearLayout.LayoutParams(dp(56), dp(12)));
         statusView = text("正在准备…", 17, TEXT, true);
         statusView.setPadding(dp(12), 0, 0, 0);
         statusRow.addView(statusView, new LinearLayout.LayoutParams(
@@ -192,20 +194,6 @@ public class MainActivity extends Activity {
         statusCard.addView(statusRow);
         root.addView(statusCard, withBottom(matchWrap(), 16));
 
-        // 星核配对 PIN 面板：未配对连星核时大字显示，计算机端输入后自动继续
-        pinPanel = card();
-        pinPanel.setVisibility(View.GONE);
-        TextView pinTitle = text("请在计算机端星核中输入此 PIN", 17, TEXT, true);
-        pinTitle.setGravity(Gravity.CENTER);
-        pinPanel.addView(pinTitle);
-        pinView = text("", 48, TEAL, true);
-        pinView.setGravity(Gravity.CENTER);
-        pinView.setPadding(0, dp(6), 0, dp(2));
-        pinPanel.addView(pinView);
-        TextView pinHint = text("输入后点击计算机端的确认按钮，手机将自动继续连接", 13, SUB, false);
-        pinHint.setGravity(Gravity.CENTER);
-        pinPanel.addView(pinHint);
-        root.addView(pinPanel, withBottom(matchWrap(), 16));
 
         devicesPanel = panel();
         assistPanel = panel();
@@ -256,9 +244,13 @@ public class MainActivity extends Activity {
                 setStatus("初始化失败，请在「我的」页面查看诊断日志", false);
             }
         });
+        // 连接过的主机立即显示卡片，不等扫描；扫描只是把状态更新为在线
+        showRememberedHosts();
         // 启动模式：关掉自动搜索设备时打开不扫描，等用户点「重新找电脑」
         if (sp("stream").getBoolean("autoScan", true)) {
             startScan();
+        } else if (hostList.getChildCount() > 0) {
+            setStatus("点击设备卡片即可连接", false);
         } else {
             emptyView.setVisibility(View.VISIBLE);
             setStatus("点击「重新搜索」查找可用设备", false);
@@ -286,10 +278,16 @@ public class MainActivity extends Activity {
     private void refreshTabButtons() {
         for (int i = 0; i < tabButtons.size(); i++) {
             boolean sel = i == currentTab;
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(sel ? ACCENT_SOFT : Color.TRANSPARENT);
-            bg.setCornerRadius(dp(16));
-            tabButtons.get(i).setBackground(bg);
+            if (sel) {
+                tabButtons.get(i).setBackground(embossedBg(
+                        Color.rgb(240, 249, 255), Color.rgb(186, 230, 253),
+                        Color.rgb(125, 190, 230)));
+                tabButtons.get(i).setElevation(dp(3));
+            } else {
+                tabButtons.get(i).setBackground(embossedBg(
+                        Color.WHITE, Color.rgb(226, 232, 240), CARD_LINE));
+                tabButtons.get(i).setElevation(dp(1));
+            }
             tabButtons.get(i).setTextColor(sel ? BLUE : SUB);
             tabButtons.get(i).setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
@@ -413,15 +411,6 @@ public class MainActivity extends Activity {
             sp("stream").edit().putBoolean("viewOnly", false).apply();
             connect(ip, ip, false, savedPairCode(ip));
         }), withBottom(matchWrap(), 8));
-        manualCard.addView(bigButton("连接星核（手动IP）", false, v -> {
-            String ip = ipInput.getText().toString().trim();
-            if (ip.isEmpty()) {
-                Toast.makeText(this, "请输入计算机 IP 地址", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            sp("stream").edit().putBoolean("viewOnly", false).apply();
-            connectGs(ip, ip);
-        }));
         assistPanel.addView(manualCard, withBottom(matchWrap(), 16));
     }
 
@@ -644,7 +633,7 @@ public class MainActivity extends Activity {
         logView.setPadding(dp(12), dp(10), dp(12), dp(10));
         GradientDrawable logBg = new GradientDrawable();
         logBg.setColor(Color.rgb(248, 250, 252));
-        logBg.setCornerRadius(dp(12));
+        logBg.setCornerRadius(dp(6));
         logBg.setStroke(dp(1), CARD_LINE);
         logView.setBackground(logBg);
         logScroll = new ScrollView(this);
@@ -809,10 +798,10 @@ public class MainActivity extends Activity {
 
     // ---------- 设备详情页 ----------
 
-    private void showDetail(String ip, String name, boolean gs) {
+    private void showDetail(String ip, String name, boolean remote) {
         detailIp = ip;
         detailName = name;
-        detailGs = gs;
+        detailRemote = remote;
         currentTab = 0;
         devicesPanel.setVisibility(View.GONE);
         assistPanel.setVisibility(View.GONE);
@@ -835,16 +824,15 @@ public class MainActivity extends Activity {
         headRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView icon = text("🖥", 30, TEXT, false);
         icon.setGravity(Gravity.CENTER);
-        GradientDrawable iconBg = new GradientDrawable();
-        iconBg.setColor(gs ? Color.rgb(219, 234, 254) : Color.rgb(209, 250, 229));
-        iconBg.setCornerRadius(dp(16));
-        icon.setBackground(iconBg);
-        headRow.addView(icon, new LinearLayout.LayoutParams(dp(64), dp(64)));
+        icon.setBackground(embossedBg(Color.rgb(236, 253, 245),
+                Color.rgb(167, 243, 208), Color.rgb(110, 200, 160)));
+        icon.setElevation(dp(3));
+        headRow.addView(icon, new LinearLayout.LayoutParams(dp(72), dp(56)));
         LinearLayout headTexts = new LinearLayout(this);
         headTexts.setOrientation(LinearLayout.VERTICAL);
         headTexts.setPadding(dp(14), 0, 0, 0);
         headTexts.addView(text(name, 22, TEXT, true));
-        headTexts.addView(text("● 在线 · " + (gs ? "星核" : "奇迹串流") + " · " + ip,
+        headTexts.addView(text("● 奇迹串流 · " + ip,
                 14, TEAL, false));
         headRow.addView(headTexts, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -859,12 +847,9 @@ public class MainActivity extends Activity {
 
         // 功能格：文件传输 / 观看模式 / 终端 / 更多工具
         LinearLayout grid1 = gridRow();
-        grid1.addView(detailButton(gs ? "📁 文件传输\n星核不可用" : "📁 文件传输", gs,
-                v -> {
-                    if (gs) gsUnavailable("文件传输");
-                    else showFileDialog();
-                }), gridLp(false));
-        grid1.addView(detailButton("👀 观看模式", false,
+        grid1.addView(detailButton("📁 文件传输",
+                v -> showFileDialog()), gridLp(false));
+        grid1.addView(detailButton("👀 观看模式",
                 v -> enterDesktop(true)), gridLp(true));
         detailPanel.addView(grid1, withBottom(matchWrap(), 10));
 
@@ -872,9 +857,9 @@ public class MainActivity extends Activity {
         morePanel.setOrientation(LinearLayout.VERTICAL);
         morePanel.setVisibility(View.GONE);
         LinearLayout grid2 = gridRow();
-        grid2.addView(detailButton("⌨ 终端", false, v -> showTerminalDialog()),
+        grid2.addView(detailButton("⌨ 终端", v -> showTerminalDialog()),
                 gridLp(false));
-        Button moreButton = detailButton("🛠 更多工具 ▾", false, v -> {
+        Button moreButton = detailButton("🛠 更多工具 ▾", v -> {
             boolean show = morePanel.getVisibility() != View.VISIBLE;
             morePanel.setVisibility(show ? View.VISIBLE : View.GONE);
             ((Button) v).setText(show ? "🛠 更多工具 ▴" : "🛠 更多工具 ▾");
@@ -882,34 +867,23 @@ public class MainActivity extends Activity {
         grid2.addView(moreButton, gridLp(true));
         detailPanel.addView(grid2, withBottom(matchWrap(), 10));
 
-        // 更多工具：远程开机 / 重启 / 关机（自研专属，星核标注不可用）
+        // 更多工具：远程开机 / 重启 / 关机
         LinearLayout moreCard = card();
         LinearLayout powerRow = gridRow();
-        powerRow.addView(detailButton(gs ? "⏰ 远程开机\n星核不可用" : "⏰ 远程开机", gs,
-                v -> {
-                    if (gs) gsUnavailable("远程开机");
-                    else wakeOnLan();
-                }), gridLp(false));
-        powerRow.addView(detailButton(gs ? "🔄 重启\n星核不可用" : "🔄 重启", gs,
-                v -> {
-                    if (gs) gsUnavailable("远程重启");
-                    else confirmPower("restart", "重新启动计算机");
-                }), gridLp(true));
-        powerRow.addView(detailButton(gs ? "⏻ 关机\n星核不可用" : "⏻ 关机", gs,
-                v -> {
-                    if (gs) gsUnavailable("远程关机");
-                    else confirmPower("shutdown", "关闭计算机");
-                }), gridLp(true));
+        powerRow.addView(detailButton("⏰ 远程开机",
+                v -> wakeOnLan()), gridLp(false));
+        powerRow.addView(detailButton("🔄 重启",
+                v -> confirmPower("restart", "重新启动计算机")), gridLp(true));
+        powerRow.addView(detailButton("⏻ 关机",
+                v -> confirmPower("shutdown", "关闭计算机")), gridLp(true));
         moreCard.addView(powerRow);
-        if (!gs) {
-            Button pairButton = smallButton("修改配对码", v -> {
-                sp("stream").edit().putBoolean("viewOnly", false).apply();
-                showPairCodeDialog(detailIp, detailName, false);
-            });
-            LinearLayout.LayoutParams pairLp = matchWrap();
-            pairLp.topMargin = dp(10);
-            moreCard.addView(pairButton, pairLp);
-        }
+        Button pairButton = smallButton("修改配对码", v -> {
+            sp("stream").edit().putBoolean("viewOnly", false).apply();
+            showPairCodeDialog(detailIp, detailName, detailRemote);
+        });
+        LinearLayout.LayoutParams pairLp = matchWrap();
+        pairLp.topMargin = dp(10);
+        moreCard.addView(pairButton, pairLp);
         morePanel.addView(moreCard);
         detailPanel.addView(morePanel, withBottom(matchWrap(), 14));
 
@@ -936,40 +910,17 @@ public class MainActivity extends Activity {
         return lp;
     }
 
-    /** 详情功能按钮；unavailable=true 灰色标注（点了弹说明，不假装能用）。 */
-    private Button detailButton(String label, boolean unavailable,
-                                View.OnClickListener listener) {
+    /** 详情功能按钮（长方形浮雕，见 bigButton）。 */
+    private Button detailButton(String label, View.OnClickListener listener) {
         Button b = bigButton(label, false, listener);
         b.setTextSize(16);
-        if (unavailable) {
-            b.setTextColor(FAINT);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.rgb(241, 245, 249));
-            bg.setCornerRadius(dp(16));
-            bg.setStroke(dp(1), CARD_LINE);
-            b.setBackground(bg);
-        }
         return b;
-    }
-
-    private void gsUnavailable(String feature) {
-        new AlertDialog.Builder(this)
-                .setTitle(feature + "：星核不可用")
-                .setMessage("「" + feature + "」是奇迹串流主机程序的功能，"
-                        + "星核连接不支持此功能。如需使用，"
-                        + "请在设备列表中选择同一台计算机的「奇迹串流」设备进行连接。")
-                .setPositiveButton("确定", null)
-                .show();
     }
 
     /** 进入桌面 / 观看模式：观看先写 stream/viewOnly=true，普通进入写 false。 */
     private void enterDesktop(boolean viewOnly) {
         sp("stream").edit().putBoolean("viewOnly", viewOnly).apply();
-        if (detailGs) {
-            connectGs(detailIp, detailName);
-        } else {
-            connect(detailIp, detailName, false, savedPairCode(detailIp));
-        }
+        connect(detailIp, detailName, detailRemote, savedPairCode(detailIp));
     }
 
     private void showTerminalDialog() {
@@ -1431,7 +1382,6 @@ public class MainActivity extends Activity {
 
     private void stopScanners() {
         if (scanner != null && scanner.isRunning()) scanner.stop();
-        if (gsScanner != null && gsScanner.isRunning()) gsScanner.stop();
     }
 
     private void startScan() {
@@ -1440,9 +1390,13 @@ public class MainActivity extends Activity {
         stopScanners();
         seenIps.clear();
         hostList.removeAllViews();
+        hostStatusViews.clear();
+        hostNameViews.clear();
+        // 连接过的主机先立即显示，扫描到在线再原地更新状态，不等扫描才出卡
+        showRememberedHosts();
         emptyView.setVisibility(View.GONE);
         scanning = true;
-        pendingScans = 2; // 自研 + 星核，两个都结束才判定没发现/自动切远程
+        pendingScans = 1; // 只剩自研扫描器
         scanFoundTotal = 0;
         scanCancelledAny = false;
         setStatus("正在搜索局域网设备…", true);
@@ -1450,20 +1404,7 @@ public class MainActivity extends Activity {
             @Override
             public void onFound(String ip, String hostname, String source) {
                 runOnUiThread(() -> {
-                    if (gen == scanGeneration) addHostCard(ip, hostname, false);
-                });
-            }
-
-            @Override
-            public void onDone(int foundCount, boolean cancelled) {
-                onScanDone(gen, foundCount, cancelled);
-            }
-        });
-        gsScanner = new GsHostScanner(this, this::appendLog, new GsHostScanner.Callback() {
-            @Override
-            public void onFound(String ip, String hostname, String source) {
-                runOnUiThread(() -> {
-                    if (gen == scanGeneration) addHostCard(ip, hostname, true);
+                    if (gen == scanGeneration) addHostCard(ip, hostname, false, false);
                 });
             }
 
@@ -1473,10 +1414,9 @@ public class MainActivity extends Activity {
             }
         });
         scanner.start();
-        gsScanner.start();
     }
 
-    /** 两个扫描器 onDone 合并计数：都结束才判定结果（远程只走自研，保持原逻辑）。 */
+    /** 扫描结束判定：没发现且没有已连接主机卡片时才显示空状态/自动切远程。 */
     private void onScanDone(int gen, int foundCount, boolean cancelled) {
         runOnUiThread(() -> {
             if (gen != scanGeneration) return; // 旧代扫描（已被新扫描/连接/切后台作废）
@@ -1502,6 +1442,9 @@ public class MainActivity extends Activity {
                     sp("stream").edit().putBoolean("viewOnly", false).apply();
                     connect(remoteHost, "远程电脑", true,
                             sp("helper").getString("token", ""));
+                } else if (hostList.getChildCount() > 0) {
+                    // 有连接过的主机卡片：不显示空状态，可点卡片直接尝试连接
+                    setStatus("未搜索到在线设备，可点击已连接过的设备尝试连接", false);
                 } else {
                     emptyView.setVisibility(View.VISIBLE);
                     setStatus("未发现设备", false);
@@ -1511,65 +1454,129 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void addHostCard(String ip, String hostname, boolean gs) {
-        // 去重键 = ip+类型：同一台电脑自研/星核两张卡都显示
-        if (!seenIps.add(ip + "|" + (gs ? "gs" : "miracle"))) return;
+    // ---------- 已连接主机持久化 ----------
+    // prefs hosts/list：每行 ip\t名称\t远程(0/1)\t最近连接时间，最近连接的在前，上限 8 台。
+    // 打开应用立即按此显示卡片；扫描到在线时只更新状态行，不重复出卡。
+
+    private void rememberHost(String ip, String name, boolean remote) {
+        if (ip == null || ip.trim().isEmpty()) return;
+        String host = ip.trim();
+        String label = name == null || name.trim().isEmpty() ? host : name.trim();
+        List<String> lines = new ArrayList<>();
+        lines.add(host + "\t" + label + "\t" + (remote ? "1" : "0")
+                + "\t" + System.currentTimeMillis());
+        for (String line : rememberedHostLines()) {
+            String[] f = line.split("\t", -1);
+            if (f.length >= 1 && !f[0].equals(host) && lines.size() < 8) {
+                lines.add(line);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String line : lines) {
+            if (sb.length() > 0) sb.append("\n");
+            sb.append(line);
+        }
+        sp("hosts").edit().putString("list", sb.toString()).apply();
+    }
+
+    private List<String> rememberedHostLines() {
+        List<String> out = new ArrayList<>();
+        String raw = sp("hosts").getString("list", "");
+        if (raw != null && !raw.trim().isEmpty()) {
+            for (String line : raw.split("\n")) {
+                if (!line.trim().isEmpty()) out.add(line.trim());
+            }
+        }
+        if (out.isEmpty()) {
+            // 老版本升级种子：以前连接过的地址（probe/ip 或 route/lanHost 且存有配对口令）
+            String ip = sp("probe").getString("ip", "").trim();
+            if (ip.isEmpty()) ip = sp("route").getString("lanHost", "").trim();
+            if (!ip.isEmpty() && !savedPairCode(ip).isEmpty()) {
+                out.add(ip + "\t" + ip + "\t0\t0");
+            }
+        }
+        return out;
+    }
+
+    /** 立即显示连接过的主机卡片（不等扫描）。调用前 hostList 应已清空。 */
+    private void showRememberedHosts() {
+        for (String line : rememberedHostLines()) {
+            String[] f = line.split("\t", -1);
+            if (f.length < 1 || f[0].trim().isEmpty()) continue;
+            String ip = f[0].trim();
+            String name = f.length > 1 && !f[1].trim().isEmpty() ? f[1].trim() : ip;
+            boolean remote = f.length > 2 && "1".equals(f[2].trim());
+            addHostCard(ip, name, remote, true);
+        }
+    }
+
+    private void addHostCard(String ip, String hostname, boolean remote,
+                             boolean remembered) {
         String name = hostname == null || hostname.trim().isEmpty()
                 ? "电脑" : hostname.trim();
+        if (!seenIps.add(ip)) {
+            // 已有卡片（连接过的主机先显示）：扫描确认在线后原地更新状态行
+            TextView st = hostStatusViews.get(ip);
+            if (st != null && !remembered) {
+                st.setText("● 在线 · 奇迹串流 · " + ip);
+                st.setTextColor(TEAL);
+                TextView nv = hostNameViews.get(ip);
+                if (nv != null) nv.setText(name);
+            }
+            return;
+        }
         LinearLayout card = card();
         card.setClickable(true);
-        // 点卡片进设备详情（不直接连）；长按自研卡改配对码
-        card.setOnClickListener(v -> showDetail(ip, name, gs));
-        if (!gs) {
-            card.setOnLongClickListener(v -> {
-                sp("stream").edit().putBoolean("viewOnly", false).apply();
-                showPairCodeDialog(ip, name, false);
-                return true;
-            });
-        }
+        // 点卡片进设备详情（不直接连）；长按改配对码
+        card.setOnClickListener(v -> showDetail(ip, name, remote));
+        card.setOnLongClickListener(v -> {
+            sp("stream").edit().putBoolean("viewOnly", false).apply();
+            showPairCodeDialog(ip, name, remote);
+            return true;
+        });
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         TextView icon = text("🖥", 28, TEXT, false);
         icon.setGravity(Gravity.CENTER);
-        GradientDrawable iconBg = new GradientDrawable();
-        iconBg.setColor(gs ? Color.rgb(219, 234, 254) : Color.rgb(209, 250, 229));
-        iconBg.setCornerRadius(dp(16));
-        icon.setBackground(iconBg);
-        row.addView(icon, new LinearLayout.LayoutParams(dp(60), dp(60)));
+        icon.setBackground(embossedBg(Color.rgb(236, 253, 245),
+                Color.rgb(167, 243, 208), Color.rgb(110, 200, 160)));
+        icon.setElevation(dp(3));
+        row.addView(icon, new LinearLayout.LayoutParams(dp(68), dp(52)));
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setPadding(dp(14), 0, dp(10), 0);
-        texts.addView(text(name, 20, TEXT, true));
-        texts.addView(text("● 在线 · " + (gs ? "星核" : "奇迹串流") + " · " + ip,
-                14, TEAL, false));
+        TextView nameView = text(name, 20, TEXT, true);
+        texts.addView(nameView);
+        hostNameViews.put(ip, nameView);
+        TextView status = text(remembered
+                ? "● 已连接过 · 点击连接 · " + ip
+                : "● 在线 · 奇迹串流 · " + ip,
+                14, remembered ? SUB : TEAL, false);
+        texts.addView(status);
+        hostStatusViews.put(ip, status);
         row.addView(texts, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        // 「连接」按钮直接进桌面（与点卡片进详情区分）
+        // 「连接」按钮直接进桌面（与点卡片进详情区分）：长方形浮雕，不用胶囊
         Button go = new Button(this);
         go.setText("连接");
         go.setTextSize(16);
         go.setTextColor(Color.WHITE);
         go.setTypeface(Typeface.DEFAULT_BOLD);
         go.setAllCaps(false);
-        GradientDrawable goBg = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT, new int[]{BLUE, TEAL});
-        goBg.setCornerRadius(dp(999));
-        go.setBackground(goBg);
-        go.setPadding(dp(20), dp(10), dp(20), dp(10));
+        go.setBackground(embossedBg(Color.rgb(59, 130, 246),
+                Color.rgb(13, 116, 104), Color.rgb(30, 90, 180)));
+        go.setElevation(dp(4));
+        go.setPadding(dp(22), dp(10), dp(22), dp(10));
         go.setOnClickListener(v -> {
             sp("stream").edit().putBoolean("viewOnly", false).apply();
-            if (gs) {
-                connectGs(ip, name);
-            } else {
-                connect(ip, name, false, savedPairCode(ip));
-            }
+            connect(ip, name, remote, savedPairCode(ip));
         });
         row.addView(go);
         card.addView(row);
         hostList.addView(card, withBottom(matchWrap(), 12));
-        if (!busy) setStatus("已发现设备，点击卡片查看详情", scanning);
+        if (!busy && !remembered) setStatus("已发现设备，点击卡片查看详情", scanning);
     }
 
     // ---------- 配对码 / 远程设置 ----------
@@ -1723,6 +1730,7 @@ public class MainActivity extends Activity {
                 appendLog("=== 会话已启动，打开串流页 ===");
                 setStatus("会话已启动，正在打开画面…", true);
                 streamedOnce = true;
+                rememberHost(ip, name, remote); // 连接过就记住，下次打开立即显示
                 final String appTitle = target.title;
                 runOnUiThread(() -> {
                     Intent intent = new Intent(this, StreamActivity.class);
@@ -1737,13 +1745,10 @@ public class MainActivity extends Activity {
                     }
                     intent.putExtra(StreamActivity.EXTRA_SESSION_URL, sessionUrl);
                     intent.putExtra(StreamActivity.EXTRA_PAIRING_CODE, effectiveCode);
-                    intent.putExtra(StreamActivity.EXTRA_RIKEY_HEX,
-                            params.riKey == null ? "" : Probe.hex(params.riKey));
                     intent.putExtra(StreamActivity.EXTRA_APP_TITLE, appTitle);
                     intent.putExtra(StreamActivity.EXTRA_FPS, chosenFps());
                     intent.putExtra(StreamActivity.EXTRA_BITRATE, chosenBitrateKbps());
                     intent.putExtra(StreamActivity.EXTRA_REMOTE, remote);
-                    intent.putExtra(StreamActivity.EXTRA_MODE, "miracle");
                     startActivity(intent);
                 });
             } catch (Probe.AuthRejectedException e) {
@@ -1772,110 +1777,6 @@ public class MainActivity extends Activity {
                     cause = cause.getCause();
                 }
                 setStatus("连接失败：检查配对码/主机程序/端口，去「我的」页复制诊断日志",
-                        false);
-            } finally {
-                busy = false;
-            }
-        });
-    }
-
-    // ---------- 星核一键连接：查主机 →（未配对时）PIN 配对 → 启动会话 ----------
-
-    private void showPin(String pin) {
-        runOnUiThread(() -> {
-            pinView.setText(pin);
-            pinPanel.setVisibility(View.VISIBLE);
-        });
-    }
-
-    private void hidePin() {
-        runOnUiThread(() -> pinPanel.setVisibility(View.GONE));
-    }
-
-    private void connectGs(String ip, String name) {
-        if (busy) {
-            Toast.makeText(this, "正在连接，请稍候", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        scanGeneration++; // 作废扫描回调，防停扫描的 onDone 干扰连接状态
-        scanning = false;
-        stopScanners();
-        sp("probe").edit().putString("ip", ip).apply();
-        busy = true;
-        setStatus("正在连接星核 " + name + "…", true);
-        executor.execute(() -> {
-            try {
-                if (gsProbe == null) gsProbe = new GsProbe(getFilesDir(), this::appendLog);
-                gsProbe.host = ip;
-                appendLog("=== 星核一键连接 " + name + " @ " + ip + " ===");
-                gsProbe.serverInfo();
-
-                if (gsProbe.hasStoredServerCert()) {
-                    // 已配对过：拉列表失败是网络/主机忙问题，绝不误判未配对重走 PIN。
-                    setStatus("已配对星核，正在准备画面…", true);
-                    try {
-                        gsProbe.appList();
-                    } catch (Exception e) {
-                        throw new IllegalStateException("已配对星核，但主机无响应（可能为主机繁忙或网络异常，请稍后重试，无需重新配对）："
-                                + e.getMessage(), e);
-                    }
-                    appendLog("已配对星核（本地有证书），跳过 PIN");
-                } else {
-                    String pin = String.format(Locale.US, "%04d",
-                            new SecureRandom().nextInt(10000));
-                    appendLog("星核未配对，生成 PIN 等待计算机端输入");
-                    showPin(pin);
-                    setStatus("在电脑星核里输入 PIN…", true);
-                    gsProbe.pair(pin);
-                    hidePin();
-                    setStatus("星核配对成功", true);
-                    gsProbe.appList();
-                }
-
-                if (gsProbe.apps.isEmpty()) {
-                    throw new IllegalStateException("星核没有可启动的画面");
-                }
-                GsProbe.App target = gsProbe.apps.get(0);
-                for (GsProbe.App app : gsProbe.apps) {
-                    if (app.title != null
-                            && app.title.toLowerCase(Locale.US).contains("desktop")) {
-                        target = app;
-                        break;
-                    }
-                }
-                setStatus("正在启动「" + target.title + "」…", true);
-                GsProbe.SessionParams params = gsProbe.launch(target.id, chosenFps(),
-                        sp("stream").getInt("width", 2340),
-                        sp("stream").getInt("height", 1080));
-                appendLog("=== 星核会话已启动，打开串流页 ===");
-                setStatus("会话已启动，正在打开画面…", true);
-                streamedOnce = true;
-                final String appTitle = target.title;
-                runOnUiThread(() -> {
-                    Intent intent = new Intent(this, StreamActivity.class);
-                    intent.putExtra(StreamActivity.EXTRA_HOST, params.host);
-                    intent.putExtra(StreamActivity.EXTRA_SESSION_URL, params.sessionUrl);
-                    intent.putExtra(StreamActivity.EXTRA_RIKEY_HEX,
-                            GsProbe.hex(params.riKey));
-                    intent.putExtra(StreamActivity.EXTRA_APP_TITLE, appTitle);
-                    intent.putExtra(StreamActivity.EXTRA_FPS, chosenFps());
-                    intent.putExtra(StreamActivity.EXTRA_BITRATE, chosenBitrateKbps());
-                    intent.putExtra(StreamActivity.EXTRA_REMOTE, false);
-                    intent.putExtra(StreamActivity.EXTRA_MODE, "gs");
-                    startActivity(intent);
-                });
-            } catch (Exception e) {
-                hidePin();
-                appendLog("!!! 星核连接失败: " + e.getMessage());
-                Throwable cause = e.getCause();
-                while (cause != null) {
-                    appendLog("    原因: " + cause);
-                    cause = cause.getCause();
-                }
-                String reason = e.getMessage() == null ? String.valueOf(e) : e.getMessage();
-                if (reason.length() > 90) reason = reason.substring(0, 90) + "…";
-                setStatus("星核连接失败：" + reason
-                        + "。请确认星核在计算机上运行、手机与计算机同一 WiFi，详情见诊断日志",
                         false);
             } finally {
                 busy = false;
@@ -1927,16 +1828,26 @@ public class MainActivity extends Activity {
         });
     }
 
+    /**
+     * 长方形浮雕背景：小圆角（6dp，不是圆形/胶囊）+ 上亮下暗渐变 + 描边，
+     * 配 View elevation 投影形成浮雕质感。按钮/卡片/图标底统一走这里。
+     */
+    private GradientDrawable embossedBg(int topColor, int bottomColor, int strokeColor) {
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{topColor, bottomColor});
+        bg.setCornerRadius(dp(6));
+        bg.setStroke(dp(1), strokeColor);
+        return bg;
+    }
+
     private LinearLayout card() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(18), dp(16), dp(18), dp(16));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(CARD);
-        bg.setCornerRadius(dp(20));
-        bg.setStroke(dp(1), CARD_LINE);
-        card.setBackground(bg);
-        card.setElevation(dp(2));
+        card.setBackground(embossedBg(Color.WHITE,
+                Color.rgb(232, 238, 245), CARD_LINE));
+        card.setElevation(dp(4));
         return card;
     }
 
@@ -1947,11 +1858,10 @@ public class MainActivity extends Activity {
     }
 
     private void styleInput(EditText input) {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.rgb(248, 250, 252));
-        bg.setCornerRadius(dp(14));
-        bg.setStroke(dp(1), CARD_LINE);
-        input.setBackground(bg);
+        // 输入框反向渐变（上暗下亮）做凹陷浮雕，与凸起按钮区分
+        input.setBackground(embossedBg(Color.rgb(226, 232, 240),
+                Color.WHITE, CARD_LINE));
+        input.setElevation(dp(1));
         input.setPadding(dp(16), dp(14), dp(16), dp(14));
         input.setTextSize(16);
     }
@@ -1973,15 +1883,12 @@ public class MainActivity extends Activity {
         b.setTextColor(primary ? Color.WHITE : TEXT);
         if (primary) b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setAllCaps(false);
-        GradientDrawable bg = primary
-                ? new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                        new int[]{BLUE, TEAL})
-                : new GradientDrawable();
-        if (!primary) bg.setColor(CARD);
-        bg.setCornerRadius(dp(16));
-        if (!primary) bg.setStroke(dp(1), CARD_LINE);
-        b.setBackground(bg);
-        b.setElevation(dp(2));
+        b.setBackground(primary
+                ? embossedBg(Color.rgb(59, 130, 246), Color.rgb(13, 116, 104),
+                        Color.rgb(30, 90, 180))
+                : embossedBg(Color.WHITE, Color.rgb(226, 232, 240), CARD_LINE));
+        b.setElevation(dp(4));
+        b.setStateListAnimator(null);
         b.setPadding(dp(16), dp(15), dp(16), dp(15));
         b.setOnClickListener(listener);
         return b;
