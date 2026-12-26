@@ -48,7 +48,7 @@ type Config struct {
 	FFmpegPath     string `json:"ffmpeg_path"`
 	AudioEnabled   bool   `json:"audio_enabled"`
 	AudioDevice    string `json:"audio_device"` // dshow 设备名，空=自动探测
-	MicSink        string `json:"mic_sink"`     // pyaudio|file
+	MicSink        string `json:"mic_sink"`     // waveout|file
 	MicDevice      string `json:"mic_device"`   // 虚拟声卡输出名，默认 CABLE Input
 	MicPython      string `json:"mic_python"`
 	MaxUploadBytes int64  `json:"max_upload_bytes"`
@@ -136,7 +136,7 @@ func defaultConfig() Config {
 		Encoder:        "auto",
 		Capture:        "auto",
 		AudioEnabled:   true,
-		MicSink:        "pyaudio",
+		MicSink:        "waveout",
 		MicDevice:      "CABLE Input",
 		MicPython:      "python",
 		MaxUploadBytes: 2 << 30,
@@ -183,7 +183,7 @@ func loadConfig(path string) Config {
 		cfg.Capture = "auto"
 	}
 	if cfg.MicSink == "" {
-		cfg.MicSink = "pyaudio"
+		cfg.MicSink = "waveout"
 	}
 	if cfg.MicDevice == "" {
 		cfg.MicDevice = "CABLE Input"

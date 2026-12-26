@@ -125,6 +125,22 @@ final class Probe {
         return v == null ? "" : v.trim();
     }
 
+    /** 读已配对主机的持久口令（文件传输/剪贴板/麦克风共用同一口令，
+     *  不要再让用户单独填一遍 helper token，那正是文件传输无效的根因）。 */
+    static String storedCredential(File dir, String host) {
+        if (dir == null || host == null || host.trim().isEmpty()) return "";
+        Properties p = new Properties();
+        File f = new File(dir, CRED_FILE);
+        if (!f.exists()) return "";
+        try (FileInputStream in = new FileInputStream(f)) {
+            p.load(in);
+        } catch (Exception e) {
+            return "";
+        }
+        String v = p.getProperty(host.trim().toLowerCase(java.util.Locale.US), "");
+        return v == null ? "" : v.trim();
+    }
+
     /** 是否已配对过当前主机（本地有持久口令）。有则免输码，失败只报网络/主机问题。 */
     boolean hasStoredServerCert() {
         return !credential().isEmpty();

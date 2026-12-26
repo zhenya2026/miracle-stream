@@ -116,10 +116,12 @@ public class StreamActivity extends Activity {
     private int currentTab;
     private final Button[] tabButtons = new Button[5];
     private final LinearLayout[] tabPages = new LinearLayout[5];
-    private final Button[] fpsButtons = new Button[5];
+    private final Button[] fpsButtons = new Button[6];
     private final Button[] qualityButtons = new Button[5];
     private final Button[] resolutionButtons = new Button[3];
-    private static final int[] FPS_CHOICES = {30, 60, 90, 120, 144};
+    private final Button[] displayModeButtons = new Button[3];
+    // 0=不限制（按手机屏幕最高刷新率封顶，如 120Hz 屏最高 120 帧）
+    private static final int[] FPS_CHOICES = {30, 60, 90, 120, 144, 0};
     private static final int[] QUALITY_KBPS = {0, 8000, 14000, 30000}; // 自动/高清/超清/原画，第5个为自定义
     private static final int[][] RESOLUTION_CHOICES = {{2340, 1080}, {1950, 900}, {1560, 720}};
     private View menuScrim; // 菜单打开时的全屏透明遮罩：点菜单外空白关闭
@@ -526,16 +528,21 @@ public class StreamActivity extends Activity {
         LinearLayout fpsRow = menuRow();
         for (int i = 0; i < FPS_CHOICES.length; i++) {
             final int fpsChoice = FPS_CHOICES[i];
-            fpsButtons[i] = overlayButton(fpsChoice + "帧", v -> {
+            fpsButtons[i] = overlayButton(
+                    fpsChoice <= 0 ? "不限制" : fpsChoice + "帧", v -> {
                 getSharedPreferences("stream", MODE_PRIVATE).edit()
                         .putInt("fps", fpsChoice).apply();
-                sessionFps = fpsChoice;
+                int eff = effectiveFps(fpsChoice);
+                sessionFps = eff;
                 boolean live = session != null
-                        && session.reconfigure(0, 0, fpsChoice, 0);
-                Toast.makeText(this, "帧率已调整为 " + fpsChoice
+                        && session.reconfigure(0, 0, eff, 0);
+                Toast.makeText(this, "帧率已调整为 "
+                        + (fpsChoice <= 0 ? "不限制（屏幕上限 " + eff + " 帧）"
+                                : eff + " 帧")
                         + (live ? "，实时生效" : "，重新连接后生效"),
                         Toast.LENGTH_SHORT).show();
-                appendLog("帧率设置=" + fpsChoice + (live ? "（实时）" : "（重连）"));
+                appendLog("帧率设置=" + fpsChoice + " 实际=" + eff
+                        + (live ? "（实时）" : "（重连）"));
                 refreshMenuLabels();
                 pokeMenu();
             });
@@ -603,7 +610,8 @@ public class StreamActivity extends Activity {
                 Toast.makeText(this, "分辨率已调整为 " + w + "×" + h
                         + (live ? "，实时生效" : "，重新连接后生效"),
                         Toast.LENGTH_SHORT).show();
-                appendLog("分辨率设置=" + w + "x" + h + "（重连生效）");
+                appendLog("分辨率设置=" + w + "x" + h
+                        + (live ? "（实时，主机重启视频管线）" : "（重连生效）"));
                 refreshMenuLabels();
                 pokeMenu();
             });
@@ -611,19 +619,27 @@ public class StreamActivity extends Activity {
         }
         equalizeRow(resRow);
         dispPage.addView(resRow);
+        dispPage.addView(menuGroupLabel("显示方式（实时生效）"));
+        LinearLayout dispModeRow = menuRow();
+        String[] dispModeNames = {"完整等比", "铺满裁切", "拉伸铺满"};
+        for (int i = 0; i < dispModeNames.length; i++) {
+            final int mode = i;
+            displayModeButtons[i] = overlayButton(dispModeNames[i], v -> {
+                displayMode = mode;
+                getSharedPreferences("stream", MODE_PRIVATE).edit()
+                        .putInt("displayMode", displayMode).apply();
+                applyDisplayLayout();
+                Toast.makeText(this, displayModeLabel() + "，实时生效",
+                        Toast.LENGTH_SHORT).show();
+                appendLog("显示方式=" + displayModeLabel());
+                refreshMenuLabels();
+                pokeMenu();
+            });
+            dispModeRow.addView(displayModeButtons[i]);
+        }
+        equalizeRow(dispModeRow);
+        dispPage.addView(dispModeRow);
         LinearLayout dispRow = menuRow();
-        displayModeButton = overlayButton(displayModeLabel(), v -> {
-            displayMode = (displayMode + 1) % 3;
-            getSharedPreferences("stream", MODE_PRIVATE).edit()
-                    .putInt("displayMode", displayMode).apply();
-            displayModeButton.setText(displayModeLabel());
-            applyDisplayLayout();
-            Toast.makeText(this, displayModeLabel() + "，实时生效",
-                    Toast.LENGTH_SHORT).show();
-            appendLog("显示方式=" + displayModeLabel());
-            pokeMenu();
-        });
-        dispRow.addView(displayModeButton);
         perfButton = overlayButton("", v -> {
             perfOverlayOn = !perfOverlayOn;
             getSharedPreferences("stream", MODE_PRIVATE).edit()
@@ -990,7 +1006,7 @@ public class StreamActivity extends Activity {
             return;
         }
 
-        sessionFps = getIntent().getIntExtra(EXTRA_FPS, 60);
+        sessionFps = effectiveFps(getIntent().getIntExtra(EXTRA_FPS, 60));
         sessionBitrateKbps = getIntent().getIntExtra(EXTRA_BITRATE, 14000);
         appendLog("串流 请求画面=" + WIDTH + "x" + HEIGHT
                 + "x" + sessionFps + " 码率=" + sessionBitrateKbps + "Kbps"
@@ -1096,6 +1112,26 @@ public class StreamActivity extends Activity {
         if (hasFocus) hideSystemBars();
     }
 
+    /** 手机屏幕最高刷新率（封顶帧率用）。 */
+    private int displayMaxFps() {
+        try {
+            android.view.Display d = getWindowManager().getDefaultDisplay();
+            float max = d.getRefreshRate();
+            for (android.view.Display.Mode m : d.getSupportedModes()) {
+                max = Math.max(max, m.getRefreshRate());
+            }
+            return Math.max(30, Math.round(max));
+        } catch (Exception e) {
+            return 120;
+        }
+    }
+
+    /** 帧率选择换算实际帧率：不限制/144 都不超过屏幕最高刷新率。 */
+    private int effectiveFps(int choice) {
+        int cap = displayMaxFps();
+        return choice <= 0 ? cap : Math.min(choice, cap);
+    }
+
     private String displayModeLabel() {
         return displayMode == 1 ? "显示：铺满裁切"
                 : displayMode == 2 ? "显示：拉伸铺满" : "显示：完整等比";
@@ -1107,13 +1143,33 @@ public class StreamActivity extends Activity {
         int w = rootLayout.getWidth();
         int h = rootLayout.getHeight();
         if (w <= 0 || h <= 0) return;
-        float scale = displayMode == 1
-                ? Math.max(w / (float) WIDTH, h / (float) HEIGHT)
-                : Math.min(w / (float) WIDTH, h / (float) HEIGHT);
+        // 串流帧内含黑边（桌面 16:9 等比填充进 2340x1080），显示方式必须按
+        // 桌面内容区算，否则帧与屏幕同宽高比时三档看起来一模一样（点了没变化）。
+        double contentAspect = (desktopW > 0 && desktopH > 0)
+                ? desktopW / (double) desktopH : WIDTH / (double) HEIGHT;
+        double frameAspect = WIDTH / (double) HEIGHT;
+        // 内容区在帧内的占比
+        double contentWFrac = contentAspect >= frameAspect
+                ? 1.0 : contentAspect / frameAspect;
+        double contentHFrac = contentAspect >= frameAspect
+                ? frameAspect / contentAspect : 1.0;
         FrameLayout.LayoutParams lp =
                 (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
-        lp.width = displayMode == 2 ? w : Math.round(WIDTH * scale);
-        lp.height = displayMode == 2 ? h : Math.round(HEIGHT * scale);
+        if (displayMode == 1) {
+            // 铺满裁切：内容区等比放大铺满屏幕，黑边和超出部分裁掉
+            double scale = Math.max(w / (WIDTH * contentWFrac),
+                    h / (HEIGHT * contentHFrac));
+            lp.width = (int) Math.round(WIDTH * scale);
+            lp.height = (int) Math.round(HEIGHT * scale);
+        } else if (displayMode == 2) {
+            // 拉伸铺满：内容区拉伸到整屏（黑边推出屏幕外）
+            lp.width = (int) Math.round(w / contentWFrac);
+            lp.height = (int) Math.round(h / contentHFrac);
+        } else {
+            float scale = Math.min(w / (float) WIDTH, h / (float) HEIGHT);
+            lp.width = Math.round(WIDTH * scale);
+            lp.height = Math.round(HEIGHT * scale);
+        }
         lp.gravity = Gravity.CENTER;
         surfaceView.setLayoutParams(lp);
     }
@@ -2017,6 +2073,9 @@ public class StreamActivity extends Activity {
             setChipSelected(resolutionButtons[i],
                     RESOLUTION_CHOICES[i][0] == prefW && RESOLUTION_CHOICES[i][1] == prefH);
         }
+        for (int i = 0; i < displayModeButtons.length; i++) {
+            setChipSelected(displayModeButtons[i], i == displayMode);
+        }
         for (int i = 0; i < tabButtons.length; i++) {
             setChipSelected(tabButtons[i], i == currentTab);
         }
@@ -2185,7 +2244,11 @@ public class StreamActivity extends Activity {
         String token = getSharedPreferences("helper", MODE_PRIVATE)
                 .getString("token", "").trim();
         if (token.isEmpty()) {
-            Toast.makeText(this, "请输入主机程序显示的配对码", Toast.LENGTH_LONG).show();
+            // 与串流共用配对口令：已配对就直接用，不再单独填一遍
+            token = Probe.storedCredential(getFilesDir(), host);
+        }
+        if (token.isEmpty()) {
+            Toast.makeText(this, "尚未配对，请先完成首次配对", Toast.LENGTH_LONG).show();
             showTokenDialog();
             return false;
         }

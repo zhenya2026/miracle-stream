@@ -520,9 +520,9 @@ public class MainActivity extends Activity {
                 idx -> sp("stream").edit()
                         .putInt("width", resolutions[idx][0])
                         .putInt("height", resolutions[idx][1]).apply());
-        final int[] fpsOptions = {30, 60, 90, 120, 144};
-        choiceRow(video, "帧率", "每秒画面帧数；帧率越高越流畅，流量消耗也越大",
-                new String[]{"30帧", "60帧", "90帧", "120帧", "144帧"},
+        final int[] fpsOptions = {30, 60, 90, 120, 144, 0};
+        choiceRow(video, "帧率", "每秒画面帧数；不限制按屏幕最高刷新率封顶（如120Hz屏最高120帧）",
+                new String[]{"30帧", "60帧", "90帧", "120帧", "144帧", "不限制"},
                 () -> {
                     int fps = sp("stream").getInt("fps", 60);
                     for (int i = 0; i < fpsOptions.length; i++) {
@@ -530,7 +530,10 @@ public class MainActivity extends Activity {
                     }
                     return -1;
                 },
-                () -> sp("stream").getInt("fps", 60) + "帧",
+                () -> {
+                    int fps = sp("stream").getInt("fps", 60);
+                    return fps <= 0 ? "不限制" : fps + "帧";
+                },
                 idx -> sp("stream").edit().putInt("fps", fpsOptions[idx]).apply());
         infoRow(video, "HDR", null, "不支持", false, null);
         infoRow(video, "显示样式", "固定为完整显示，不裁切画面", "完整显示", true,
@@ -953,6 +956,10 @@ public class MainActivity extends Activity {
 
     private String helperTokenOrToast() {
         String token = sp("helper").getString("token", "").trim();
+        if (token.isEmpty()) {
+            // 与串流共用配对口令（按当前详情主机读），已配对直接用
+            token = Probe.storedCredential(getFilesDir(), detailIp);
+        }
         if (token.isEmpty()) {
             Toast.makeText(this, "尚未配对，请先点击「进入桌面」完成首次配对",
                     Toast.LENGTH_LONG).show();
