@@ -2527,19 +2527,6 @@ public class StreamActivity extends Activity {
             }
 
             @Override
-            public void onCursorSync(double x01, double y01, int dw, int dh) {
-                runOnUiThread(() -> {
-                    cursorFx = (float) Math.max(0, Math.min(1, x01));
-                    cursorFy = (float) Math.max(0, Math.min(1, y01));
-                    if (dw > 0) desktopW = dw;
-                    if (dh > 0) desktopH = dh;
-                    if (cursorView != null) cursorView.invalidate();
-                    appendLog("光标位置已同步 " + Math.round(cursorFx * 100) + "%,"
-                            + Math.round(cursorFy * 100) + "%");
-                });
-            }
-
-            @Override
             public void onError(String message) {
                 finishTransfer(false, message);
             }
