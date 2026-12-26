@@ -107,8 +107,15 @@ func (in *InputInjector) Handle(msg map[string]any) {
 		w := numOr(msg, "width", 0)
 		hgt := numOr(msg, "height", 0)
 		if w > 0 && hgt > 0 {
-			injectMouseMove(clamp01(numOr(msg, "x", 0)/w),
-				clamp01(numOr(msg, "y", 0)/hgt))
+			// 手机坐标是串流帧坐标，桌面画面在帧内等比缩放+黑边填充：
+			// 必须扣除黑边再映射，否则点击位置系统性偏移（越靠边越偏，
+			// 表现为触屏点不准/时灵时不灵）。
+			rx, ry := numOr(msg, "x", 0)/w, numOr(msg, "y", 0)/hgt
+			p := in.h.stream.paramsSnapshot()
+			padX, padY, cw, ch := contentRect(p)
+			sx := rx * float64(p.Width)
+			sy := ry * float64(p.Height)
+			injectMouseMove(clamp01((sx-padX)/cw), clamp01((sy-padY)/ch))
 		} else {
 			injectMouseMove(clamp01(numOr(msg, "x", 0)),
 				clamp01(numOr(msg, "y", 0)))
@@ -169,7 +176,7 @@ func (in *InputInjector) Handle(msg map[string]any) {
 }
 
 // 修饰键必须用左侧具体键码（左Shift 0xA0/左Ctrl 0xA2/左Alt 0xA4）：
- // 通用 VK_SHIFT/VK_CONTROL 注入后 Ctrl+Shift+Esc 等组合键不被外壳识别。
+// 通用 VK_SHIFT/VK_CONTROL 注入后 Ctrl+Shift+Esc 等组合键不被外壳识别。
 var modifierOrder = []struct{ bit, vk int }{{2, 0xA2}, {1, 0xA0}, {4, 0xA4}, {8, 0x5B}} // Ctrl->Shift->Alt->Win 顺序按下
 
 func mouseButtonName(msg map[string]any) string {

@@ -186,6 +186,7 @@ final class Protocol {
     static final int FLAG_PARITY = 0x04;
     static final int FLAG_CONFIG = 0x02;
     static final int FLAG_PING = 0x80;
+    static final int FLAG_NACK = 0x10; // 手机→主机丢片重传请求，负载=缺片位图
 
     /** 组一个 UDP ping 包（视频/音频共用形状，靠 magic 区分）。 */
     static byte[] udpPing(boolean video, int sessionId) {

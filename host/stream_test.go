@@ -11,9 +11,14 @@ import (
 func TestBuildVideoPackets(t *testing.T) {
 	au := bytes.Repeat([]byte{0xAB}, 2500)
 	pkts := buildVideoPackets(0x11223344, flagKeyframe|flagConfig, 7, 123456, au, 1200)
-	if len(pkts) != 3 {
-		t.Fatalf("分片数=%d 期望3", len(pkts))
+	// 3 数据分片 + 1 FEC 校验包（小帧也保护，丢一片可恢复）
+	if len(pkts) != 4 {
+		t.Fatalf("分片数=%d 期望4（3数据+1校验）", len(pkts))
 	}
+	if pkts[3][3]&flagParity == 0 {
+		t.Fatalf("第4包应为 FEC 校验包 flags=%d", pkts[3][3])
+	}
+	pkts = pkts[:3]
 	var reassembled []byte
 	for i, pkt := range pkts {
 		if pkt[0] != 'M' || pkt[1] != 'V' || pkt[2] != 1 {

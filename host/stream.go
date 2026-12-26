@@ -33,6 +33,7 @@ const (
 	flagConfig      = 0x02
 	flagPing        = 0x80
 	flagParity      = 0x04 // XOR FEC 校验包：每 8 个分片一组，丢 1 片可恢复
+	flagNack        = 0x10 // 手机→主机丢片重传请求：负载为缺片位图
 	fecGroupSize    = 8
 )
 
@@ -88,6 +89,11 @@ type StreamManager struct {
 	lastIDR       time.Time
 	lastKeyframe  time.Time
 	paceNext      time.Time // UDP pacing 下一包最早发送时刻
+
+	cacheMu    sync.Mutex
+	pktCache   map[uint32][][]byte // 近期帧分片缓存，NACK 重传用
+	pktOrder   []uint32
+	nackResent atomic.Uint64
 
 	frameID   atomic.Uint32
 	audioSeq  atomic.Uint32
@@ -170,7 +176,7 @@ func encoderArgs(enc string, p StreamParams) []string {
 	buf := fmt.Sprintf("%dk", max(250, p.BitrateKbps/4)) // VBV 收紧，限制关键帧体积
 	gop := fmt.Sprintf("%d", p.FPS)                      // 1 秒一个自然关键帧，丢帧靠它恢复，不重启管线
 	common := []string{"-b:v", br, "-maxrate", br, "-bufsize", buf,
-		"-g", gop, "-bf", "0", "-profile:v", "high"}
+		"-g", gop, "-bf", "0", "-refs", "1", "-profile:v", "high"}
 	switch enc {
 	case "h264_nvenc": // N 卡
 		return append([]string{"-c:v", enc, "-preset", "p1", "-tune", "ull",
@@ -261,7 +267,7 @@ func captureArgs(capture string, p StreamParams) ([]string, string) {
 			"-draw_mouse", "1", "-i", "desktop", "-vf", scale}, "gdigrab"
 	default: // ddagrab：DXGI Desktop Duplication
 		return []string{"-f", "lavfi", "-i",
-			fmt.Sprintf("ddagrab=output_idx=0:framerate=%d", p.FPS),
+			fmt.Sprintf("ddagrab=output_idx=0:framerate=%d:draw_mouse=1", p.FPS),
 			"-vf", "hwdownload,format=bgra," + scale}, "ddagrab"
 	}
 }
@@ -360,6 +366,7 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 		"bitrate_kbps": p.BitrateKbps, "encoder": enc, "capture": capture,
 		"audio": map[string]any{"sample_rate": 48000, "channels": 2,
 			"frame_ms": p.AudioFrameMs, "device": audioNote},
+		"cursor":  cursorStreamFraction(p),
 		"message": "串流已开始，编码器：" + enc,
 	}, nil
 }
@@ -433,11 +440,11 @@ func (s *StreamManager) runVideoOnce(ctx context.Context, ffmpeg, enc, capture s
 func (s *StreamManager) RequestIDR() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.running || time.Since(s.lastIDR) < 5*time.Second {
+	if !s.running || time.Since(s.lastIDR) < 2*time.Second {
 		return
 	}
-	if !s.lastKeyframe.IsZero() && time.Since(s.lastKeyframe) < 3*time.Second {
-		return // 关键帧刚出过/马上自然来，忽略本次请求
+	if !s.lastKeyframe.IsZero() && time.Since(s.lastKeyframe) < 1200*time.Millisecond {
+		return // GOP 1 秒自然关键帧马上到，忽略；超时未到说明管线异常，重启
 	}
 	s.lastIDR = time.Now()
 	log.Printf("长时间无关键帧，重启视频管线请求 IDR")
@@ -495,17 +502,27 @@ func (s *StreamManager) Reconfigure(p StreamParams) (map[string]any, error) {
 		return nil, fmt.Errorf("串流未在进行中")
 	}
 	cur := s.params
-	if p.Width > 0 { cur.Width = p.Width }
-	if p.Height > 0 { cur.Height = p.Height }
-	if p.FPS > 0 { cur.FPS = p.FPS }
-	if p.BitrateKbps > 0 { cur.BitrateKbps = p.BitrateKbps }
+	if p.Width > 0 {
+		cur.Width = p.Width
+	}
+	if p.Height > 0 {
+		cur.Height = p.Height
+	}
+	if p.FPS > 0 {
+		cur.FPS = p.FPS
+	}
+	if p.BitrateKbps > 0 {
+		cur.BitrateKbps = p.BitrateKbps
+	}
 	cur.normalize()
 	s.params = cur
 	s.paceNext = time.Time{}
 	vc := s.videoCancel
 	s.mu.Unlock()
 	log.Printf("实时调整推流：%dx%d@%d %dkbps", cur.Width, cur.Height, cur.FPS, cur.BitrateKbps)
-	if vc != nil { vc() }
+	if vc != nil {
+		vc()
+	}
 	return map[string]any{"type": "stream_reconfigured", "width": cur.Width,
 		"height": cur.Height, "fps": cur.FPS, "bitrate_kbps": cur.BitrateKbps}, nil
 }
@@ -564,8 +581,16 @@ func (h *Host) mediaReadLoop(conn *net.UDPConn, kind string) {
 		if err != nil {
 			return
 		}
-		if n < 8 || buf[0] != 'M' || buf[2] != protocolVersion ||
-			buf[3]&flagPing == 0 {
+		if n < 8 || buf[0] != 'M' || buf[2] != protocolVersion {
+			continue
+		}
+		if buf[3]&flagNack != 0 {
+			if kind == "视频" && buf[1] == 'V' {
+				h.stream.handleNack(buf[:n], addr)
+			}
+			continue
+		}
+		if buf[3]&flagPing == 0 {
 			continue
 		}
 		session := binary.LittleEndian.Uint32(buf[4:8])
@@ -609,6 +634,7 @@ func (s *StreamManager) sendVideo(flags byte, frameID, tsMs uint32, au []byte) {
 		rate = 200_000
 	}
 	pkts := buildVideoPackets(session, flags, frameID, tsMs, au, maxFrag)
+	s.cachePackets(frameID, pkts)
 	for i, pkt := range pkts {
 		if i > 0 && i%4 == 0 {
 			s.mu.Lock()
@@ -663,7 +689,7 @@ func buildVideoPackets(session uint32, flags byte, frameID, tsMs uint32, au []by
 	// 即可恢复，避免关键帧因丢一片整帧作废导致黑屏等下一关键帧。
 	// 校验包头：flags|flagParity，frag_index=组号，20:22=校验负载长，
 	// 22:24=该组最后一片原始长度（恢复末片时截断用）。
-	if fragCount > fecGroupSize {
+	if fragCount >= 2 { // 小 P 帧也要保护：丢一片整帧作废，后续 P 帧拖影
 		for g := 0; g*fecGroupSize < fragCount; g++ {
 			start := g * fecGroupSize
 			end := min(start+fecGroupSize, fragCount)
@@ -893,4 +919,100 @@ func (s *StreamManager) pumpOggOpus(r io.Reader, frameMs int) {
 			}
 		}
 	}
+}
+
+// cachePackets 缓存近期帧的数据分片（不含校验包），供手机 NACK 重传。
+// 局域网 RTT 仅数毫秒，重传恢复远快于等下一关键帧，是治拖影的主力。
+func (s *StreamManager) cachePackets(frameID uint32, pkts [][]byte) {
+	data := pkts
+	for i, pkt := range pkts {
+		if pkt[3]&flagParity != 0 {
+			data = pkts[:i]
+			break
+		}
+	}
+	s.cacheMu.Lock()
+	if s.pktCache == nil {
+		s.pktCache = map[uint32][][]byte{}
+	}
+	if _, dup := s.pktCache[frameID]; !dup {
+		s.pktOrder = append(s.pktOrder, frameID)
+	}
+	s.pktCache[frameID] = data
+	for len(s.pktOrder) > 240 { // 约 4 秒 @60fps，足够覆盖重传窗口
+		delete(s.pktCache, s.pktOrder[0])
+		s.pktOrder = s.pktOrder[1:]
+	}
+	s.cacheMu.Unlock()
+}
+
+// handleNack 处理手机丢片重传请求：包头同视频包，负载为缺片位图（bit i=缺第 i 片）。
+func (s *StreamManager) handleNack(buf []byte, addr *net.UDPAddr) {
+	if len(buf) < videoHeaderLen {
+		return
+	}
+	session := binary.LittleEndian.Uint32(buf[4:8])
+	frameID := binary.LittleEndian.Uint32(buf[8:12])
+	payloadLen := int(binary.LittleEndian.Uint16(buf[20:22]))
+	if payloadLen <= 0 || videoHeaderLen+payloadLen > len(buf) || payloadLen > 64 {
+		return
+	}
+	s.mu.Lock()
+	ok := s.running && session != 0 && session == s.sessionID
+	dst := s.videoDst
+	s.mu.Unlock()
+	if !ok || dst == nil || !dst.IP.Equal(addr.IP) || dst.Port != addr.Port {
+		return // 只给已登记的手机地址重传
+	}
+	s.cacheMu.Lock()
+	pkts := s.pktCache[frameID]
+	s.cacheMu.Unlock()
+	if pkts == nil {
+		return
+	}
+	bitmap := buf[videoHeaderLen : videoHeaderLen+payloadLen]
+	for i := 0; i < len(pkts) && i < payloadLen*8; i++ {
+		if bitmap[i/8]&(1<<uint(i%8)) != 0 {
+			if _, err := s.h.videoUDP.WriteToUDP(pkts[i], addr); err == nil {
+				s.nackResent.Add(1)
+				s.bytesSent.Add(uint64(len(pkts[i])))
+			}
+		}
+	}
+}
+
+// contentRect 计算桌面画面在串流帧中的实际区域（等比缩放+黑边填充后）。
+// 返回内容区左上角与宽高（串流坐标）。桌面尺寸未知时退化为整帧。
+func contentRect(p StreamParams) (padX, padY, contentW, contentH float64) {
+	dw, dh := desktopSize()
+	if dw <= 0 || dh <= 0 {
+		return 0, 0, float64(p.Width), float64(p.Height)
+	}
+	scale := min(float64(p.Width)/float64(dw), float64(p.Height)/float64(dh))
+	contentW, contentH = float64(dw)*scale, float64(dh)*scale
+	return (float64(p.Width) - contentW) / 2, (float64(p.Height) - contentH) / 2,
+		contentW, contentH
+}
+
+// cursorStreamFraction 当前光标位置换算为串流帧分数坐标，供手机虚拟光标对齐。
+func cursorStreamFraction(p StreamParams) map[string]any {
+	cx, cy, ok := cursorPos01()
+	if !ok {
+		return map[string]any{"x": 0.5, "y": 0.5}
+	}
+	padX, padY, cw, ch := contentRect(p)
+	dw, dh := desktopSize()
+	return map[string]any{
+		"x":         (padX + cx*cw) / float64(p.Width),
+		"y":         (padY + cy*ch) / float64(p.Height),
+		"desktop_w": dw, "desktop_h": dh,
+	}
+}
+
+func (s *StreamManager) paramsSnapshot() StreamParams {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.params
+	p.normalize()
+	return p
 }

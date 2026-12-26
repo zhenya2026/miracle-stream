@@ -36,3 +36,6 @@ func injectMouseButton(button string, down bool) {
 func injectMouseWheel(delta int)  { logInput("滚轮 %d", delta) }
 func injectKey(vk int, down bool) { logInput("按键 vk=%d down=%v", vk, down) }
 func injectUnicode(r rune)        { logInput("文本 %q", r) }
+
+func desktopSize() (int, int)               { return 0, 0 }
+func cursorPos01() (float64, float64, bool) { return 0, 0, false }

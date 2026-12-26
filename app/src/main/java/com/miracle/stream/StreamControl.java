@@ -10,6 +10,10 @@ interface StreamControl {
         void onError(String message);
 
         void onTerminated(String message);
+
+        /** 主机回报光标在串流帧中的分数坐标（虚拟光标对齐用）。 */
+        default void onCursorSync(double x01, double y01, int desktopW, int desktopH) {
+        }
     }
 
     void start() throws Exception;

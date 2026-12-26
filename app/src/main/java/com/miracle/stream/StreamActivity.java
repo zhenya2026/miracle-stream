@@ -20,7 +20,10 @@ import android.widget.SeekBar;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.os.Build;
@@ -143,6 +146,10 @@ public class StreamActivity extends Activity {
     private volatile String errorStatus;
 
     private SurfaceView surfaceView;
+    // 虚拟光标：电脑光标在画面里太小/捕获不稳，手机端叠加绘制跟随位置
+    private View cursorView;
+    private float cursorFx = 0.5f, cursorFy = 0.5f; // 串流帧分数坐标
+    private int desktopW, desktopH;
     private TextView statusView;
     private LinearLayout logPanel;
     private TextView logView;
@@ -350,6 +357,43 @@ public class StreamActivity extends Activity {
             }
         });
         root.addView(gamepadOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        cursorView = new View(this) {
+            private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Path arrow = new Path();
+            {
+                fill.setColor(Color.WHITE);
+                fill.setStyle(Paint.Style.FILL);
+                fill.setShadowLayer(dp(3), dp(1), dp(2), Color.argb(160, 0, 0, 0));
+                stroke.setColor(Color.BLACK);
+                stroke.setStyle(Paint.Style.STROKE);
+                stroke.setStrokeWidth(Math.max(1.5f, dp(1)));
+                stroke.setStrokeJoin(Paint.Join.ROUND);
+            }
+            @Override
+            protected void onDraw(Canvas canvas) {
+                if (surfaceView == null || surfaceView.getWidth() <= 0) return;
+                float x = surfaceView.getLeft() + cursorFx * surfaceView.getWidth();
+                float y = surfaceView.getTop() + cursorFy * surfaceView.getHeight();
+                float u = dp(1);
+                arrow.reset();
+                arrow.moveTo(x, y);
+                arrow.lineTo(x, y + 19 * u);
+                arrow.lineTo(x + 5.5f * u, y + 14 * u);
+                arrow.lineTo(x + 8.5f * u, y + 21 * u);
+                arrow.lineTo(x + 11.5f * u, y + 19.5f * u);
+                arrow.lineTo(x + 8.5f * u, y + 13 * u);
+                arrow.lineTo(x + 14 * u, y + 13 * u);
+                arrow.close();
+                canvas.drawPath(arrow, fill);
+                canvas.drawPath(arrow, stroke);
+            }
+        };
+        cursorView.setClickable(false);
+        cursorView.setFocusable(false);
+        root.addView(cursorView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         // 菜单抽屉：右侧半屏滑出面板，左侧串流画面可见；半透明深色、仅左侧圆角。
@@ -962,6 +1006,19 @@ public class StreamActivity extends Activity {
             }
 
             @Override
+            public void onCursorSync(double x01, double y01, int dw, int dh) {
+                runOnUiThread(() -> {
+                    cursorFx = (float) Math.max(0, Math.min(1, x01));
+                    cursorFy = (float) Math.max(0, Math.min(1, y01));
+                    if (dw > 0) desktopW = dw;
+                    if (dh > 0) desktopH = dh;
+                    if (cursorView != null) cursorView.invalidate();
+                    appendLog("光标位置已同步 " + Math.round(cursorFx * 100) + "%,"
+                            + Math.round(cursorFy * 100) + "%");
+                });
+            }
+
+            @Override
             public void onError(String message) {
                 errorStatus = message;
                 appendLog("会话错误: " + message);
@@ -1521,7 +1578,7 @@ public class StreamActivity extends Activity {
                     lastX = x; lastY = y;
                     break;
                 }
-                if (Math.abs(x - downX) + Math.abs(y - downY) > dp(12)) {
+                if (Math.hypot(x - downX, y - downY) > dp(18)) { // 阈值太小手指抖动就判滑动、轻点不发
                     if (!movedFar) {
                         movedFar = true;
                         handler.removeCallbacks(longPressRunnable);
@@ -1556,6 +1613,7 @@ public class StreamActivity extends Activity {
                         int dy = (int) pendingDy;
                         if (dx != 0 || dy != 0) {
                             session.mouseMoveRel(dx, dy);
+                            moveCursorBy(dx, dy);
                             pendingDx -= dx; pendingDy -= dy;
                         }
                     }
@@ -1614,7 +1672,8 @@ public class StreamActivity extends Activity {
                         appendLog("手势：双指轻点=右键");
                     }
                 } else if (!movedFar && !longPressFired && !wasLeftDown && held < 500) {
-                    click(1); // 单指轻点=左键（触摸屏已先把光标移到点处）
+                    if (inputMode == MODE_TOUCH) sendAbs(e.getX(), e.getY());
+                    click(1); // 单指轻点=左键（触摸屏先把光标移到松手处再点）
                     lastTapUpMs = System.currentTimeMillis();
                     lastTapX = downX; lastTapY = downY;
                 }
@@ -1663,7 +1722,24 @@ public class StreamActivity extends Activity {
         handler.postDelayed(() -> { if (session != null) session.mouseButton(false, button); }, 60);
     }
 
+    private void moveCursorTo(float viewX, float viewY) {
+        int w = surfaceView.getWidth(), h = surfaceView.getHeight();
+        if (w <= 0 || h <= 0) return;
+        cursorFx = Math.max(0f, Math.min(1f, viewX / w));
+        cursorFy = Math.max(0f, Math.min(1f, viewY / h));
+        if (cursorView != null) cursorView.invalidate();
+    }
+
+    private void moveCursorBy(int dx, int dy) {
+        float scaleX = desktopW > 0 ? desktopW : WIDTH;
+        float scaleY = desktopH > 0 ? desktopH : HEIGHT;
+        cursorFx = Math.max(0f, Math.min(1f, cursorFx + dx / scaleX));
+        cursorFy = Math.max(0f, Math.min(1f, cursorFy + dy / scaleY));
+        if (cursorView != null) cursorView.invalidate();
+    }
+
     private void sendAbs(float x, float y) {
+        moveCursorTo(x, y);
         int w = surfaceView.getWidth(), h = surfaceView.getHeight();
         if (w <= 0 || h <= 0) return;
         int ax = Math.round(x / w * (WIDTH - 1));
@@ -1753,6 +1829,10 @@ public class StreamActivity extends Activity {
         getSharedPreferences("stream", MODE_PRIVATE).edit().putInt("inputMode", mode).apply();
         if (gamepadOverlay != null) {
             gamepadOverlay.setVisibility(mode == MODE_GAMEPAD ? View.VISIBLE : View.GONE);
+        }
+        if (cursorView != null) {
+            cursorView.setVisibility(mode == MODE_GAMEPAD ? View.GONE : View.VISIBLE);
+            cursorView.invalidate();
         }
         for (int i = 0; i < modeButtons.length; i++) {
             setChipSelected(modeButtons[i], i == mode);
@@ -2387,6 +2467,19 @@ public class StreamActivity extends Activity {
             @Override
             public void onSuccess(String message) {
                 finishTransfer(true, message);
+            }
+
+            @Override
+            public void onCursorSync(double x01, double y01, int dw, int dh) {
+                runOnUiThread(() -> {
+                    cursorFx = (float) Math.max(0, Math.min(1, x01));
+                    cursorFy = (float) Math.max(0, Math.min(1, y01));
+                    if (dw > 0) desktopW = dw;
+                    if (dh > 0) desktopH = dh;
+                    if (cursorView != null) cursorView.invalidate();
+                    appendLog("光标位置已同步 " + Math.round(cursorFx * 100) + "%,"
+                            + Math.round(cursorFy * 100) + "%");
+                });
             }
 
             @Override

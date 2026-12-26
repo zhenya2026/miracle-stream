@@ -54,6 +54,8 @@ final class StreamSession implements StreamControl {
     private Socket controlSocket;
     private OutputStream controlOut;
     private final BlockingQueue<byte[]> outQueue = new LinkedBlockingQueue<>();
+    /** 输入专用优先队列：剪贴板大文本等普通消息不能堵住键鼠（时灵时不灵）。 */
+    private final BlockingQueue<byte[]> inputQueue = new LinkedBlockingQueue<>();
     private static final byte[] POISON = new byte[0];
     private Thread writerThread;
     private Thread readerThread;
@@ -66,6 +68,11 @@ final class StreamSession implements StreamControl {
     private volatile ControlListener controlListener;
     private long lastIdrRequestMs;
     private long lastPingMs;
+
+    // 鼠标绝对定位合并（触屏滑动每事件一条会堵控制通道）
+    private int pendingAbsX, pendingAbsY, pendingAbsW, pendingAbsH;
+    private boolean pendingAbs;
+    private long lastAbsFlushMs;
 
     // 鼠标相对移动合并
     private int pendingDx;
@@ -225,6 +232,11 @@ final class StreamSession implements StreamControl {
             throw new IllegalStateException("电脑拒绝开始串流：" + msg);
         }
         sessionId = started.optInt("session_id", 0);
+        JSONObject cursor = started.optJSONObject("cursor");
+        if (cursor != null) {
+            callback.onCursorSync(cursor.optDouble("x", 0.5), cursor.optDouble("y", 0.5),
+                    cursor.optInt("desktop_w", 0), cursor.optInt("desktop_h", 0));
+        }
         logger.log("协商完成 session_id=" + sessionId
                 + " 实际 " + started.optInt("width", width) + "x"
                 + started.optInt("height", height) + "x"
@@ -286,6 +298,10 @@ final class StreamSession implements StreamControl {
         if (controlConnected && !stopped) outQueue.offer(Protocol.encodeJsonLine(msg));
     }
 
+    private void sendInputMessage(JSONObject msg) {
+        if (controlConnected && !stopped) inputQueue.offer(Protocol.encodeJsonLine(msg));
+    }
+
     private void send(String type) {
         try {
             JSONObject msg = new JSONObject();
@@ -299,9 +315,20 @@ final class StreamSession implements StreamControl {
     private void writerLoop() {
         try {
             while (true) {
-                byte[] line = outQueue.take();
+                byte[] line = inputQueue.poll();
+                if (line == null) {
+                    line = outQueue.poll(5, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    if (line == null) continue;
+                }
                 if (line == POISON) break;
                 controlOut.write(line);
+                controlOut.flush();
+                // 一次排空输入队列，减少逐条 flush 的系统调用
+                byte[] extra;
+                while ((extra = inputQueue.poll()) != null) {
+                    if (extra == POISON) return;
+                    controlOut.write(extra);
+                }
                 controlOut.flush();
             }
         } catch (InterruptedException ignored) {
@@ -376,6 +403,7 @@ final class StreamSession implements StreamControl {
             }
             long now = System.currentTimeMillis();
             flushMouseIfDue(now);
+            flushAbsIfDue(now);
             flushGamepadIfDue(now);
             if (controlConnected && now - lastPingMs >= PING_INTERVAL_MS) {
                 lastPingMs = now;
@@ -387,7 +415,7 @@ final class StreamSession implements StreamControl {
     @Override
     public void requestIdrThrottled() {
         long now = System.currentTimeMillis();
-        if (now - lastIdrRequestMs < 3000) return; // IDR 节流 3 秒：频繁关键帧大包更易丢
+        if (now - lastIdrRequestMs < 1000) return; // IDR 节流 1 秒：丢帧拖影尽快恢复（NACK 已挡掉多数丢包）
         lastIdrRequestMs = now;
         if (controlConnected) {
             send(Protocol.MSG_REQUEST_IDR);
@@ -424,34 +452,58 @@ final class StreamSession implements StreamControl {
             msg.put("type", Protocol.MSG_MOUSE_MOVE_REL);
             msg.put("dx", dx);
             msg.put("dy", dy);
-            sendControlMessage(msg);
+            sendInputMessage(msg);
         } catch (Exception ignored) {
         }
     }
 
     @Override
     public void mouseMoveAbs(int x, int y, int width, int height) {
+        synchronized (this) {
+            pendingAbsX = x; pendingAbsY = y;
+            pendingAbsW = width; pendingAbsH = height;
+            pendingAbs = true;
+        }
+        flushAbsIfDue(System.currentTimeMillis());
+    }
+
+    private void flushAbsIfDue(long now) {
+        int x, y, w, h;
+        synchronized (this) {
+            if (!pendingAbs || now - lastAbsFlushMs < MOUSE_FLUSH_MS) return;
+            x = pendingAbsX; y = pendingAbsY; w = pendingAbsW; h = pendingAbsH;
+            pendingAbs = false;
+            lastAbsFlushMs = now;
+        }
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", Protocol.MSG_MOUSE_MOVE_ABS);
             msg.put("x", x);
             msg.put("y", y);
-            msg.put("width", width);
-            msg.put("height", height);
-            sendControlMessage(msg);
+            msg.put("width", w);
+            msg.put("height", h);
+            sendInputMessage(msg);
         } catch (Exception ignored) {
         }
+    }
+
+    private void flushAbsNow() {
+        synchronized (this) {
+            lastAbsFlushMs = 0;
+        }
+        flushAbsIfDue(System.currentTimeMillis());
     }
 
     @Override
     public void mouseButton(boolean down, int button) { // 1左 2中 3右 4/5侧键
         flushMouseNow();
+        flushAbsNow(); // 点击前先把光标定位消息发出，防点到旧位置
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", Protocol.MSG_MOUSE_BUTTON);
             msg.put("button", button);
             msg.put("down", down);
-            sendControlMessage(msg);
+            sendInputMessage(msg);
         } catch (Exception ignored) {
         }
     }
@@ -470,7 +522,7 @@ final class StreamSession implements StreamControl {
             JSONObject msg = new JSONObject();
             msg.put("type", Protocol.MSG_MOUSE_SCROLL);
             msg.put("amount", amount);
-            sendControlMessage(msg);
+            sendInputMessage(msg);
         } catch (Exception ignored) {
         }
     }
@@ -484,7 +536,7 @@ final class StreamSession implements StreamControl {
             msg.put("vk", vkCode & 0xFF);
             msg.put("down", down);
             msg.put("modifiers", modifiers);
-            sendControlMessage(msg);
+            sendInputMessage(msg);
         } catch (Exception ignored) {
         }
     }
@@ -513,7 +565,7 @@ final class StreamSession implements StreamControl {
             JSONObject msg = new JSONObject();
             msg.put("type", Protocol.MSG_TEXT);
             msg.put("text", text);
-            sendControlMessage(msg);
+            sendInputMessage(msg);
             logger.log("input 已发送文字 " + text.length() + " 字");
         } catch (Exception e) {
             logger.log("input 文字发送失败: " + e);
@@ -598,7 +650,7 @@ final class StreamSession implements StreamControl {
             lastGamepadFlushMs = now;
             lastGamepadSentMs = now;
         }
-        sendControlMessage(msg);
+        sendInputMessage(msg);
     }
 
     // ---------- 状态/音频 ----------

@@ -69,6 +69,9 @@ final class VideoReceiver {
         final java.util.Map<Integer, Integer> parityLastLen = new HashMap<>();
         int received;
         boolean keyframe;
+        long readyAtMs;
+        long lastNackMs;
+        int nackCount;
 
         FrameAsm(long frameId, int fragCount) {
             this.frameId = frameId;
@@ -77,6 +80,11 @@ final class VideoReceiver {
     }
 
     private final Map<Long, FrameAsm> pending = new HashMap<>();
+    /** 已组齐但等前序帧（NACK 重传中）的帧，有序交付防 P 帧引用丢失帧拖影。 */
+    private final Map<Long, FrameAsm> ready = new HashMap<>();
+    private InetAddress hostAddr;
+    volatile long nackSent;
+    volatile long nackRecovered;
 
     VideoReceiver(String host, int serverPort, Probe.Logger logger, Callback callback) {
         this.host = host;
@@ -93,7 +101,7 @@ final class VideoReceiver {
         } catch (Exception ignored) {
             // 个别机型不让调大，忽略
         }
-        socket.setSoTimeout(500);
+        socket.setSoTimeout(15); // 短超时驱动 NACK/有序交付定时检查
         running = true;
         recvThread = new Thread(this::recvLoop, "video-recv");
         recvThread.setDaemon(true);
@@ -110,6 +118,10 @@ final class VideoReceiver {
     /** 协商完成、拿到 session_id 后调用：周期 ping 让电脑知道回送地址。 */
     void startPing(int sessionId) {
         this.sessionId = sessionId;
+        try {
+            hostAddr = InetAddress.getByName(host);
+        } catch (Exception ignored) {
+        }
         if (pinging) return;
         pinging = true;
         pingThread = new Thread(this::pingLoop, "video-ping");
@@ -175,6 +187,8 @@ final class VideoReceiver {
             try {
                 socket.receive(packet);
             } catch (SocketTimeoutException e) {
+                nackDueFrames();
+                drainReady();
                 pruneStaleFrames();
                 logStatsIfDue();
                 continue;
@@ -207,10 +221,10 @@ final class VideoReceiver {
         statsBytes = bytesIn;
         double secs = elapsed / 1000.0;
         logger.log(String.format(java.util.Locale.US,
-                "video 统计 包=%d(+%.0f/s) 帧=%d fps=%.0f 丢帧=%d(+%d) 码率=%.1fMbps 待组帧=%d",
+                "video 统计 包=%d(+%.0f/s) 帧=%d fps=%.0f 丢帧=%d(+%d) 码率=%.1fMbps 待组帧=%d NACK=%d",
                 packets, dPackets / secs, framesComplete, dFrames / secs,
                 framesDropped, dDropped,
-                dBytes * 8.0 / secs / 1_000_000.0, pending.size()));
+                dBytes * 8.0 / secs / 1_000_000.0, pending.size(), nackSent));
     }
 
     private void onPacket(byte[] data, int off, int len) {
@@ -280,8 +294,11 @@ final class VideoReceiver {
         tryRecover(frame);
         if (frame.received == frame.frags.length) {
             pending.remove(frameId);
-            deliver(frame);
+            frame.readyAtMs = System.currentTimeMillis();
+            ready.put(frameId, frame);
+            drainReady();
         }
+        nackDueFrames();
     }
 
     /** uint32 帧号差（处理回绕）：正数表示 a 比 b 新。 */
@@ -327,15 +344,6 @@ final class VideoReceiver {
         for (byte[] frag : frame.frags) out.write(frag, 0, frag.length);
         byte[] annexB = out.toByteArray();
 
-        if (haveDelivered) {
-            long gap = frameDiff(frame.frameId, lastDeliveredFrame) - 1;
-            if (gap > 0) {
-                framesDropped += gap;
-                logDrop("帧号跳变 " + lastDeliveredFrame + " -> " + frame.frameId
-                        + " 丢 " + gap + " 帧，请求 IDR");
-                callback.onLoss();
-            }
-        }
         pruneOlderThan(frame.frameId);
         lastDeliveredFrame = frame.frameId;
         haveDelivered = true;
@@ -346,6 +354,7 @@ final class VideoReceiver {
     }
 
     private void pruneOlderThan(long frameId) {
+        ready.keySet().removeIf(id -> frameDiff(id, frameId) < 0);
         Iterator<Map.Entry<Long, FrameAsm>> it = pending.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<Long, FrameAsm> e = it.next();
@@ -370,6 +379,89 @@ final class VideoReceiver {
             framesDropped++;
             logDrop("弃超时不完整帧 frame=" + id);
             callback.onLoss();
+        }
+    }
+
+    /**
+     * 有序交付：下一帧齐了立即交付；前序帧丢片时先等 NACK 重传（最多约 60ms），
+     * 超时或关键帧已到才跳过交付并报丢帧。直接交付引用丢失帧的 P 帧正是
+     * 弹窗区域拖影/花屏的根源。
+     */
+    private void drainReady() {
+        while (!ready.isEmpty()) {
+            FrameAsm next = null;
+            if (!haveDelivered) {
+                for (FrameAsm f : ready.values()) {
+                    if (next == null || frameDiff(f.frameId, next.frameId) < 0) next = f;
+                }
+            } else {
+                for (FrameAsm f : ready.values()) {
+                    if (frameDiff(f.frameId, lastDeliveredFrame) == 1) { next = f; break; }
+                }
+            }
+            if (next != null) {
+                ready.remove(next.frameId);
+                deliver(next);
+                continue;
+            }
+            // 有缺口：找等待最久的已齐帧
+            FrameAsm oldest = null;
+            for (FrameAsm f : ready.values()) {
+                if (oldest == null || f.readyAtMs < oldest.readyAtMs) oldest = f;
+            }
+            long waited = System.currentTimeMillis() - oldest.readyAtMs;
+            if (oldest.keyframe || waited >= 60) {
+                long gap = haveDelivered
+                        ? frameDiff(oldest.frameId, lastDeliveredFrame) - 1 : 0;
+                if (gap > 0) {
+                    framesDropped += gap;
+                    logDrop("帧号跳变丢 " + gap + " 帧（NACK 未恢复），请求 IDR");
+                    callback.onLoss();
+                }
+                ready.remove(oldest.frameId);
+                deliver(oldest);
+                continue;
+            }
+            break; // 等重传
+        }
+    }
+
+    /** 给不完整帧发 NACK 请求重传缺片：见更新帧即发，40ms 重发，最多 5 次。 */
+    private void nackDueFrames() {
+        if (hostAddr == null || sessionId == 0 || pending.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        for (FrameAsm f : pending.values()) {
+            if (f.received >= f.frags.length || f.nackCount >= 5) continue;
+            if (haveDelivered && frameDiff(f.frameId, lastDeliveredFrame) <= 0) continue;
+            // 首帧组装中先等分片自然到齐（同帧分片间隔极短），20ms 后仍缺才要
+            long dueAfter = f.nackCount == 0 ? 20 : 40;
+            long base = f.nackCount == 0 ? f.firstSeenMs : f.lastNackMs;
+            if (now - base < dueAfter) continue;
+            sendNack(f);
+            f.lastNackMs = now;
+            f.nackCount++;
+        }
+    }
+
+    private void sendNack(FrameAsm f) {
+        try {
+            int bitmapLen = (f.frags.length + 7) / 8;
+            byte[] pkt = new byte[Protocol.VIDEO_HEADER_LEN + bitmapLen];
+            pkt[0] = 'M'; pkt[1] = 'V'; pkt[2] = Protocol.VERSION;
+            pkt[3] = (byte) Protocol.FLAG_NACK;
+            Protocol.putLe32(pkt, 4, sessionId);
+            Protocol.putLe32(pkt, 8, (int) f.frameId);
+            Protocol.putLe16(pkt, 14, f.frags.length);
+            Protocol.putLe16(pkt, 20, bitmapLen);
+            for (int i = 0; i < f.frags.length; i++) {
+                if (f.frags[i] == null) {
+                    pkt[Protocol.VIDEO_HEADER_LEN + i / 8] |= (byte) (1 << (i % 8));
+                }
+            }
+            socket.send(new DatagramPacket(pkt, pkt.length, hostAddr, serverPort));
+            nackSent++;
+        } catch (Exception e) {
+            logBadPacket("NACK 发送失败: " + e);
         }
     }
 

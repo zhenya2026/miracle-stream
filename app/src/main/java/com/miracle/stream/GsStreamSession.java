@@ -163,7 +163,7 @@ final class GsStreamSession implements StreamControl {
     @Override
     public void requestIdrThrottled() {
         long now = System.currentTimeMillis();
-        if (now - lastIdrRequestMs < 3000) return; // IDR 节流 3 秒：频繁关键帧大包更易丢
+        if (now - lastIdrRequestMs < 1000) return; // IDR 节流 1 秒：丢帧拖影尽快恢复
         lastIdrRequestMs = now;
         if (control != null) control.requestIdr();
     }
@@ -179,22 +179,56 @@ final class GsStreamSession implements StreamControl {
     private void sendInput(int magic, byte[] body) {
         if (control != null) control.sendInput(inputPacket(magic, body));
     }
+    // 移动合并：ENet 可靠通道逐事件发送会排队，点击被移动堵住（时灵时不灵）
+    private int pendRelDx, pendRelDy;
+    private int pendAbsX, pendAbsY, pendAbsW, pendAbsH;
+    private boolean pendAbs;
+    private long lastMoveSentMs;
+
+    private synchronized void flushMovesLocked(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && now - lastMoveSentMs < 8) return;
+        if (pendAbs) {
+            byte[] b = new byte[10];
+            Crypto.putBe16(b, 0, clamp16(pendAbsX));
+            Crypto.putBe16(b, 2, clamp16(pendAbsY));
+            Crypto.putBe16(b, 6, clamp16(pendAbsW - 1));
+            Crypto.putBe16(b, 8, clamp16(pendAbsH - 1));
+            sendInput(5, b);
+            pendAbs = false;
+            lastMoveSentMs = now;
+        }
+        if (pendRelDx != 0 || pendRelDy != 0) {
+            byte[] b = new byte[4];
+            Crypto.putBe16(b, 0, clamp16(pendRelDx));
+            Crypto.putBe16(b, 2, clamp16(pendRelDy));
+            sendInput(7, b);
+            pendRelDx = 0; pendRelDy = 0;
+            lastMoveSentMs = now;
+        }
+    }
+
     @Override
     public void mouseMoveRel(int dx, int dy) {
         if (dx == 0 && dy == 0) return;
-        byte[] b = new byte[4];
-        Crypto.putBe16(b, 0, clamp16(dx)); Crypto.putBe16(b, 2, clamp16(dy));
-        sendInput(7, b);
+        synchronized (this) {
+            pendRelDx += dx; pendRelDy += dy;
+            flushMovesLocked(false);
+        }
     }
     @Override
     public void mouseMoveAbs(int x, int y, int width, int height) {
-        byte[] b = new byte[10];
-        Crypto.putBe16(b, 0, clamp16(x)); Crypto.putBe16(b, 2, clamp16(y));
-        Crypto.putBe16(b, 6, clamp16(width - 1)); Crypto.putBe16(b, 8, clamp16(height - 1));
-        sendInput(5, b);
+        synchronized (this) {
+            pendAbsX = x; pendAbsY = y; pendAbsW = width; pendAbsH = height;
+            pendAbs = true;
+            flushMovesLocked(false);
+        }
     }
     @Override
     public void mouseButton(boolean down, int button) { // 1左 2中 3右
+        synchronized (this) {
+            flushMovesLocked(true); // 点击前先定位
+        }
         sendInput(down ? 8 : 9, new byte[]{(byte) button});
     }
     @Override

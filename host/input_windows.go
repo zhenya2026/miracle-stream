@@ -13,9 +13,10 @@ import (
 )
 
 var (
-	user32        = syscall.NewLazyDLL("user32.dll")
-	procSendInput    = user32.NewProc("SendInput")
-	procMapVirtualKey = user32.NewProc("MapVirtualKeyW")
+	user32               = syscall.NewLazyDLL("user32.dll")
+	procSendInput        = user32.NewProc("SendInput")
+	procMapVirtualKey    = user32.NewProc("MapVirtualKeyW")
+	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
 )
 
 const (
@@ -67,8 +68,42 @@ func injectMouseMove(x01, y01 float64) {
 		mouseMoveFlag|mouseAbsoluteFlag|mouseVirtualDesk)
 }
 
+// desktopSize 主显示器像素尺寸（捕获 output_idx=0 即主屏）。
+func desktopSize() (int, int) {
+	w, _, _ := procGetSystemMetrics.Call(0) // SM_CXSCREEN
+	h, _, _ := procGetSystemMetrics.Call(1) // SM_CYSCREEN
+	return int(w), int(h)
+}
+
+type winPoint struct{ x, y int32 }
+
+// cursorPos01 当前光标在主屏的分数坐标。
+func cursorPos01() (float64, float64, bool) {
+	var pt winPoint
+	r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	dw, dh := desktopSize()
+	if r == 0 || dw <= 0 || dh <= 0 {
+		return 0, 0, false
+	}
+	return float64(pt.x) / float64(dw), float64(pt.y) / float64(dh), true
+}
+
+// injectMouseMoveRel 相对移动改走绝对定位：读当前光标位置加位移再定位，
+// 绕过 Windows 指针加速——位移与手机预期严格一致，虚拟光标不漂移、
+// 滑动距离可预测（原相对注入受系统加速曲线影响，时快时慢）。
 func injectMouseMoveRel(dx, dy int) {
-	mouseInput(int32(dx), int32(dy), 0, mouseMoveFlag)
+	var pt winPoint
+	r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	dw, dh := desktopSize()
+	if r == 0 || dw <= 0 || dh <= 0 {
+		mouseInput(int32(dx), int32(dy), 0, mouseMoveFlag)
+		return
+	}
+	nx := min(max(int(pt.x)+dx, 0), dw-1)
+	ny := min(max(int(pt.y)+dy, 0), dh-1)
+	mouseInput(int32(float64(nx)/float64(dw)*65535),
+		int32(float64(ny)/float64(dh)*65535), 0,
+		mouseMoveFlag|mouseAbsoluteFlag|mouseVirtualDesk)
 }
 
 func injectMouseButton(button string, down bool) {
@@ -121,7 +156,7 @@ func keyInput(vk, scan uint16, flags uint32) {
 }
 
 // isExtendedVK 扩展键（Win/方向键/Home 区/右 Ctrl/右 Alt 等）：
- // 不带 KEYEVENTF_EXTENDEDKEY 时 Windows 外壳会忽略 Win+D、Win+Tab 等组合键。
+// 不带 KEYEVENTF_EXTENDEDKEY 时 Windows 外壳会忽略 Win+D、Win+Tab 等组合键。
 func isExtendedVK(vk int) bool {
 	switch vk {
 	case 0x5B, 0x5C, 0x5D, // Win 左/右/Menu
