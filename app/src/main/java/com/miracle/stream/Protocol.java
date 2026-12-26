@@ -184,6 +184,7 @@ final class Protocol {
     static final int AUDIO_HEADER_LEN = 20;
     static final int FLAG_KEYFRAME = 0x01;
     static final int FLAG_PARITY = 0x04;
+    static final int FLAG_RS_FEC = 0x08; // Reed-Solomon RS(k+2,k) 双校验包
     static final int FLAG_CONFIG = 0x02;
     static final int FLAG_PING = 0x80;
     static final int FLAG_NACK = 0x10; // 手机→主机丢片重传请求，负载=缺片位图

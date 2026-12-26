@@ -56,7 +56,7 @@ func clipboardSet(text string) error {
 	switch runtime.GOOS {
 	case "windows":
 		if err := run("powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-			"-Command", "$t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t"); err != nil {
+			"-Command", "[Console]::InputEncoding=[Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t"); err != nil {
 			return fmt.Errorf("写电脑剪贴板失败：%v", err)
 		}
 		return nil

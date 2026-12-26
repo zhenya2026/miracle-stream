@@ -273,26 +273,27 @@ type failInfo struct {
 	lockUntil time.Time
 }
 
-func (h *Host) newPIN() string {
-	// 6 位数字 PIN，10 分钟有效，配对成功或过期后轮换
+func (h *Host) newPINLocked() string {
+	// 6 位数字 PIN，10 分钟有效，配对成功或过期后轮换（调用方须已持有 h.mu）
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	n := (uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])) % 1000000
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.pin = fmt.Sprintf("%06d", n)
 	h.pinExpiry = time.Now().Add(10 * time.Minute)
 	return h.pin
+}
+
+func (h *Host) newPIN() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.newPINLocked()
 }
 
 func (h *Host) currentPIN() (string, time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.pin == "" || time.Now().After(h.pinExpiry) {
-		h.mu.Unlock()
-		p := h.newPIN()
-		h.mu.Lock()
-		return p, h.pinExpiry
+		h.newPINLocked()
 	}
 	return h.pin, h.pinExpiry
 }
@@ -353,6 +354,8 @@ func localIPv4s() []string {
 }
 
 func main() {
+	restoreTimer := initHighResTimer()
+	defer restoreTimer()
 	log.SetFlags(log.LstdFlags)
 	logPath := setupLogging()
 	defer func() {
@@ -447,7 +450,14 @@ func main() {
 	safeGo("Web管理界面", h.serveWeb)
 
 	pin, expiry := h.currentPIN()
-	ffmpeg := ensureFFmpeg(cfg)
+	// ffmpeg 准备放后台异步执行，绝不阻塞主线程创建托盘图标（原生 GPU 引擎也不依赖 ffmpeg 出画面）
+	safeGo("ffmpeg准备", func() {
+		if p := ensureFFmpeg(cfg); p != "" {
+			log.Printf("ffmpeg 就绪：%s", p)
+		} else {
+			log.Printf("未检测到 ffmpeg，视频将使用原生 GPU 引擎；如需音频请将 ffmpeg.exe 放同目录：%s", exeDir())
+		}
+	})
 	fmt.Println("==============================================")
 	fmt.Println(" 奇迹串流 · 主机程序已启动（任务栏托盘常驻，无终端窗口）")
 	fmt.Printf(" 本机 IP：%s\n", strings.Join(localIPv4s(), " / "))
@@ -457,14 +467,6 @@ func main() {
 		cfg.ControlPort, cfg.VideoPort, cfg.AudioPort, cfg.DiscoveryPort)
 	fmt.Printf(" Web 管理界面：http://127.0.0.1:%d/（仅限本机访问）\n", cfg.WebPort)
 	fmt.Printf(" 文件传输目录：%s\n", cfg.ShareDir)
-	if ffmpeg == "" {
-		fmt.Println(" 警告：ffmpeg 不可用，串流画面暂不可用（程序保持运行，文件传输、剪贴板与电源管理不受影响）。")
-		fmt.Printf(" 请检查网络后重启本程序自动重试，或手动下载 %s 解压后把 bin\\ffmpeg.exe 放到：%s\n", ffmpegDownloadURL, exeDir())
-		log.Printf("未检测到 ffmpeg，已提示放置位置：%s", exeDir())
-	} else {
-		fmt.Printf(" ffmpeg：%s\n", ffmpeg)
-		fmt.Printf(" 编码器策略：%s（自动探测 NVENC/AMF/QSV，libx264 作为后备）\n", cfg.Encoder)
-	}
 	fmt.Printf(" 系统：%s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Println("==============================================")
 

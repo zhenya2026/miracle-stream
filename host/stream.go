@@ -32,7 +32,8 @@ const (
 	flagKeyframe    = 0x01
 	flagConfig      = 0x02
 	flagPing        = 0x80
-	flagParity      = 0x04 // XOR FEC 校验包：每 8 个分片一组，丢 1 片可恢复
+	flagParity      = 0x04 // FEC 校验包
+	flagRsFec       = 0x08 // Reed-Solomon RS(k+2,k) 双校验包（frag_index 高字节=校验序号 0/1，低字节=组号）
 	flagNack        = 0x10 // 手机→主机丢片重传请求：负载为缺片位图
 	fecGroupSize    = 8
 )
@@ -45,6 +46,8 @@ type StreamParams struct {
 	Audio        bool
 	AudioFrameMs int
 	MaxFrag      int
+	Codec        string // "hevc" | "h264"
+	HDR          bool   // true=10-bit HDR10 (HEVC Main10 + P010)
 }
 
 func (p *StreamParams) normalize() {
@@ -83,6 +86,9 @@ type StreamManager struct {
 	encoderActual string
 	captureActual string
 	audioActual   string
+	codecActual   string
+	hdrActual     bool
+	nativeEng     *nativeVideoEngine
 	startedAt     time.Time
 	cancel        context.CancelFunc
 	videoCancel   context.CancelFunc
@@ -323,25 +329,55 @@ func randomSessionID() uint32 {
 
 func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, error) {
 	p.normalize()
-	ffmpeg := findFFmpeg(s.h.cfg)
-	if ffmpeg == "" {
-		return nil, fmt.Errorf("未检测到 ffmpeg，无法开始串流：请将 ffmpeg.exe 置于主机程序所在目录（见 README）")
-	}
-	enc, err := s.probeEncoder(ffmpeg)
-	if err != nil {
-		return nil, err
+	if p.Codec != "hevc" {
+		p.Codec = "h264"
 	}
 	capture := strings.ToLower(s.h.cfg.Capture)
 	if capture == "auto" {
 		if runtime.GOOS == "windows" {
-			capture = "ddagrab"
+			capture = "dxgi_zero_copy"
 		} else {
 			capture = "testsrc"
 		}
 	}
+
+	// Windows 优先尝试原生 D3D11 + Media Foundation 零拷贝 GPU 引擎（支持 HEVC/HDR10 + 0ms forceIDR）
+	var nativeEng *nativeVideoEngine
+	var nativeInfo nativeEngineInfo
+	var ffmpeg, enc string
+	if runtime.GOOS == "windows" && (capture == "dxgi_zero_copy" || capture == "ddagrab") {
+		eng, info, err := openNativeEngine(p.Width, p.Height, p.FPS, p.BitrateKbps, p.Codec == "hevc", p.HDR)
+		if err == nil {
+			nativeEng = eng
+			nativeInfo = info
+			enc = info.Encoder
+			capture = "dxgi_zero_copy"
+		} else {
+			log.Printf("原生 GPU 引擎不可用（%v），自动降级 ffmpeg 管线", err)
+			capture = "ddagrab"
+		}
+	}
+	if nativeEng == nil {
+		ffmpeg = findFFmpeg(s.h.cfg)
+		if ffmpeg == "" {
+			return nil, fmt.Errorf("原生 GPU 引擎与 ffmpeg 均不可用，无法开始串流")
+		}
+		var err error
+		enc, err = s.probeEncoder(ffmpeg)
+		if err != nil {
+			return nil, err
+		}
+		nativeInfo = nativeEngineInfo{Codec: "h264", HDR: false, Encoder: enc}
+	} else {
+		ffmpeg = findFFmpeg(s.h.cfg) // 音频 Opus 编码仍使用 ffmpeg（无则仅视频）
+	}
+
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
+		if nativeEng != nil {
+			nativeEng.Close()
+		}
 		return nil, fmt.Errorf("串流已在进行中，请先停止后再重新开始")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -351,6 +387,9 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 	s.videoDst, s.audioDst = nil, nil // 等手机 ping 登记后才推媒体
 	s.params = p
 	s.encoderActual = enc
+	s.codecActual = nativeInfo.Codec
+	s.hdrActual = nativeInfo.HDR
+	s.nativeEng = nativeEng
 	s.startedAt = time.Now()
 	s.lastKeyframe, s.lastIDR, s.paceNext = time.Time{}, s.startedAt, time.Time{}
 	s.videoCancel = nil
@@ -358,10 +397,17 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 	sessionID := s.sessionID
 	s.captureActual = capture
 	s.mu.Unlock()
-	go s.videoLoop(ctx, ffmpeg, enc, capture, p)
+
+	if nativeEng != nil {
+		go s.nativeVideoLoop(ctx, nativeEng)
+	} else {
+		go s.videoLoop(ctx, ffmpeg, enc, capture, p)
+	}
 	audioNote := "音频未启用"
-	if p.Audio && s.h.cfg.AudioEnabled {
+	if p.Audio && s.h.cfg.AudioEnabled && ffmpeg != "" {
 		audioNote = s.startAudio(ctx, ffmpeg, capture, p)
+	} else if p.Audio && s.h.cfg.AudioEnabled && ffmpeg == "" {
+		audioNote = "未检测到 ffmpeg，暂仅传输视频"
 	}
 	s.mu.Lock()
 	if sessionID == s.sessionID {
@@ -370,17 +416,84 @@ func (s *StreamManager) Start(owner net.Conn, p StreamParams) (map[string]any, e
 	}
 	s.mu.Unlock()
 
-	log.Printf("开始推流：%dx%d@%d %dkbps 编码器=%s 捕获=%s 音频=%s session=%d",
-		p.Width, p.Height, p.FPS, p.BitrateKbps, enc, capture, audioNote, sessionID)
+	log.Printf("开始推流：%dx%d@%d %dkbps codec=%s hdr=%v 编码器=%s 捕获=%s 音频=%s session=%d",
+		p.Width, p.Height, p.FPS, p.BitrateKbps, nativeInfo.Codec, nativeInfo.HDR, enc, capture, audioNote, sessionID)
 	return map[string]any{
 		"type": "stream_started", "session_id": sessionID,
 		"width": p.Width, "height": p.Height, "fps": p.FPS,
-		"bitrate_kbps": p.BitrateKbps, "encoder": enc, "capture": capture,
+		"bitrate_kbps": p.BitrateKbps, "codec": nativeInfo.Codec, "hdr": nativeInfo.HDR,
+		"encoder": enc, "capture": capture,
 		"audio": map[string]any{"sample_rate": 48000, "channels": 2,
 			"frame_ms": p.AudioFrameMs, "device": audioNote},
 		"cursor":  cursorStreamFraction(p),
-		"message": "串流已开始，编码器：" + enc,
+		"message": "串流已开始：" + enc + " (" + nativeInfo.Codec + ")",
 	}, nil
+}
+
+// nativeVideoLoop 从原生 D3D11 + Media Foundation GPU 引擎零拷贝拉取完整 AnnexB 帧发往手机。
+func (s *StreamManager) nativeVideoLoop(ctx context.Context, first *nativeVideoEngine) {
+	eng := first
+	buf := make([]byte, 4<<20) // 4MB 单帧缓冲
+	for {
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			s.mu.Unlock()
+			if eng != nil {
+				eng.Close()
+			}
+			return
+		}
+		vctx, vcancel := context.WithCancel(ctx)
+		s.videoCancel = vcancel
+		s.nativeEng = eng
+		p := s.params
+		s.mu.Unlock()
+
+		for vctx.Err() == nil {
+			n, flags, tsMs := eng.ReadFrame(buf, 50)
+			if n > 0 {
+				frame := make([]byte, n)
+				copy(frame, buf[:n])
+				s.sendVideo(flags, s.frameID.Add(1), tsMs, frame)
+				s.frames.Add(1)
+			} else if n < 0 {
+				break
+			}
+		}
+		restarting := vctx.Err() != nil && ctx.Err() == nil
+		vcancel()
+		eng.Close()
+		s.mu.Lock()
+		if s.nativeEng == eng {
+			s.nativeEng = nil
+		}
+		s.mu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		if restarting {
+			// 分辨率或帧率变化：平滑重建原生引擎
+			s.mu.Lock()
+			p = s.params
+			s.mu.Unlock()
+			newEng, info, err := openNativeEngine(p.Width, p.Height, p.FPS, p.BitrateKbps, p.Codec == "hevc", p.HDR)
+			if err == nil {
+				eng = newEng
+				s.mu.Lock()
+				s.codecActual = info.Codec
+				s.hdrActual = info.HDR
+				s.encoderActual = info.Encoder
+				s.mu.Unlock()
+				log.Printf("原生 GPU 引擎已按新参数重建：%dx%d@%d %dkbps", p.Width, p.Height, p.FPS, p.BitrateKbps)
+				continue
+			}
+			log.Printf("重建原生 GPU 引擎失败：%v", err)
+		}
+		if owner := s.stopIf("原生视频管线退出", ctx, nil); owner != nil {
+			owner.Close()
+		}
+		return
+	}
 }
 
 // videoLoop 管理视频 ffmpeg 进程：ddagrab 快速失败降级 gdigrab；
@@ -457,20 +570,34 @@ func (s *StreamManager) runVideoOnce(ctx context.Context, ffmpeg, enc, capture s
 	return nil
 }
 
-// RequestIDR：手机报丢帧就尽快重启管线出 IDR 清残影。旧逻辑「关键帧
-// 1.2 秒内出过就忽略」把请求全挡掉，打开窗口时的拖影要挂到下一自然
-// 关键帧。现在只留 700ms 节流防重启风暴，关键帧刚出 250ms 内才忽略。
+// RequestIDR：原生 GPU 引擎直接通过 ICodecAPI 0ms 瞬发 IDR（零中断）；
+// ffmpeg 兜底管线仅在超过 2 秒无关键帧时才重启。
 func (s *StreamManager) RequestIDR() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.running || time.Since(s.lastIDR) < 700*time.Millisecond {
+	if !s.running {
+		s.mu.Unlock()
 		return
 	}
-	if !s.lastKeyframe.IsZero() && time.Since(s.lastKeyframe) < 250*time.Millisecond {
-		return // 关键帧刚出，残影已清，不必重启
+	if s.nativeEng != nil {
+		if time.Since(s.lastIDR) < 300*time.Millisecond {
+			s.mu.Unlock()
+			return
+		}
+		s.lastIDR = time.Now()
+		eng := s.nativeEng
+		s.mu.Unlock()
+		eng.ForceIDR()
+		return
+	}
+	defer s.mu.Unlock()
+	if time.Since(s.lastIDR) < 4*time.Second {
+		return
+	}
+	if !s.lastKeyframe.IsZero() && time.Since(s.lastKeyframe) < 2*time.Second {
+		return
 	}
 	s.lastIDR = time.Now()
-	log.Printf("手机报丢帧，重启视频管线请求 IDR 清残影")
+	log.Printf("长时间无关键帧，重启视频管线请求 IDR")
 	if s.videoCancel != nil {
 		s.videoCancel()
 	}
@@ -479,17 +606,36 @@ func (s *StreamManager) RequestIDR() {
 func (s *StreamManager) startAudio(ctx context.Context, ffmpeg, capture string, p StreamParams) string {
 	var input []string
 	var note string
+	var stdinReader io.ReadCloser
 	if capture == "testsrc" {
 		input = []string{"-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"}
 		note = "自测正弦音"
 	} else {
-		dev := detectAudioDevice(ffmpeg, s.h.cfg)
-		if dev == "" {
-			log.Printf("未检测到系统音频回环设备，将仅传输视频（安装 virtual-audio-capturer 或 VB-CABLE 后可启用音频，见 README）")
-			return "无音频回环设备，仅视频"
+		// Windows 优先使用原生 WASAPI Loopback 捕获默认播放设备的真实系统声音，
+		// 无需安装虚拟声卡或启用立体声混音，也不与 VB-CABLE 手机麦克风冲突。
+		if runtime.GOOS == "windows" && s.h.cfg.AudioDevice == "" {
+			if lb, err := startWASAPILoopback(ctx); err == nil {
+				input = []string{
+					"-f", lb.sampleFormat,
+					"-ar", fmt.Sprint(lb.sampleRate),
+					"-ac", fmt.Sprint(lb.channels),
+					"-i", "pipe:0",
+				}
+				stdinReader = lb.reader
+				note = fmt.Sprintf("WASAPI系统回环(%dHz/%dch)", lb.sampleRate, lb.channels)
+			} else {
+				log.Printf("WASAPI 回环初始化失败（%v），尝试 dshow 回环设备兜底", err)
+			}
 		}
-		input = []string{"-f", "dshow", "-i", "audio=" + dev}
-		note = dev
+		if len(input) == 0 {
+			dev := detectAudioDevice(ffmpeg, s.h.cfg)
+			if dev == "" {
+				log.Printf("未检测到系统音频回环设备，将仅传输视频")
+				return "无音频回环设备，仅视频"
+			}
+			input = []string{"-f", "dshow", "-i", "audio=" + dev}
+			note = dev
+		}
 	}
 	args := []string{"-hide_banner", "-loglevel", "warning", "-fflags", "nobuffer"}
 	args = append(args, input...)
@@ -499,16 +645,30 @@ func (s *StreamManager) startAudio(ctx context.Context, ffmpeg, capture string, 
 		"-application", "lowdelay", "-f", "ogg",
 		"-page_duration", fmt.Sprint(p.AudioFrameMs*1000), "-flush_packets", "1", "pipe:1")
 	cmd := hiddenCommandContext(ctx, ffmpeg, args...)
+	if stdinReader != nil {
+		cmd.Stdin = stdinReader
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		if stdinReader != nil {
+			stdinReader.Close()
+		}
 		return "音频启动失败：" + err.Error()
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		if stdinReader != nil {
+			stdinReader.Close()
+		}
 		return "音频启动失败：" + err.Error()
 	}
 	go func() {
+		defer func() {
+			if stdinReader != nil {
+				stdinReader.Close()
+			}
+		}()
 		s.pumpOggOpus(stdout, p.AudioFrameMs)
 		if err := cmd.Wait(); err != nil && ctx.Err() == nil {
 			log.Printf("ffmpeg 音频进程退出：%v %s", err, tail(stderr.String(), 300))
@@ -526,6 +686,9 @@ func (s *StreamManager) Reconfigure(p StreamParams) (map[string]any, error) {
 		return nil, fmt.Errorf("串流未在进行中")
 	}
 	cur := s.params
+	onlyBitrate := (p.Width <= 0 || p.Width == cur.Width) &&
+		(p.Height <= 0 || p.Height == cur.Height) &&
+		(p.FPS <= 0 || p.FPS == cur.FPS) && p.BitrateKbps > 0
 	if p.Width > 0 {
 		cur.Width = p.Width
 	}
@@ -541,14 +704,21 @@ func (s *StreamManager) Reconfigure(p StreamParams) (map[string]any, error) {
 	cur.normalize()
 	s.params = cur
 	s.paceNext = time.Time{}
+	eng := s.nativeEng
 	vc := s.videoCancel
 	s.mu.Unlock()
 	log.Printf("实时调整推流：%dx%d@%d %dkbps", cur.Width, cur.Height, cur.FPS, cur.BitrateKbps)
-	if vc != nil {
+	if eng != nil && onlyBitrate {
+		// 原生 GPU 引擎 0ms 动态调整码率，不断流、不重启
+		eng.SetBitrate(cur.BitrateKbps)
+	} else if vc != nil {
 		vc()
 	}
-	return map[string]any{"type": "stream_reconfigured", "width": cur.Width,
-		"height": cur.Height, "fps": cur.FPS, "bitrate_kbps": cur.BitrateKbps}, nil
+	return map[string]any{
+		"type": "stream_reconfigured", "width": cur.Width,
+		"height": cur.Height, "fps": cur.FPS, "bitrate_kbps": cur.BitrateKbps,
+		"cursor": cursorStreamFraction(cur),
+	}, nil
 }
 
 func (s *StreamManager) Stop(reason string) {
@@ -570,9 +740,15 @@ func (s *StreamManager) stopIf(reason string, ctx context.Context, conn net.Conn
 	s.sessionID = 0
 	s.owner = nil
 	s.videoDst, s.audioDst = nil, nil
+	s.lastKeyframe, s.lastIDR, s.paceNext = time.Time{}, time.Time{}, time.Time{}
 	s.mu.Unlock()
+	s.cacheMu.Lock()
+	s.pktCache = nil
+	s.pktOrder = nil
+	s.cacheMu.Unlock()
 	log.Printf("停止推流：%s", reason)
 	s.h.input.ReleaseAll()
+	restoreDesktopResolution()
 	return owner
 }
 
@@ -656,23 +832,21 @@ func (s *StreamManager) sendVideo(flags byte, frameID, tsMs uint32, au []byte) {
 	if dst == nil || session == 0 {
 		return // 手机还没 ping 登记，不推媒体
 	}
-	// Pacing：整帧分片瞬间突发会冲爆 WiFi/手机接收缓冲导致随机丢片。
-	// 按码率*1.25 的速率匀速发包（每 4 包校准一次时钟），单帧最多摊开
-	// 约一帧间隔；落后超过 20ms 直接重置节奏，不累积延迟。
-	rate := float64(bitrateKbps) * 1000 / 8 * 4 // 字节/秒：4 倍码率摊开，整帧约 1/4 帧间隔发完
-	if rate < 200_000 {
-		rate = 200_000
+	// Pacing：小帧（≤16片）直接发完零等待；超大关键帧每 12 包小平滑（≤2ms），
+	// 配合 Windows timeBeginPeriod(1) 避免 15.6ms 定时器拖慢整帧发包。
+	rate := float64(bitrateKbps) * 1000 / 8 * 4 // 字节/秒
+	if rate < 400_000 {
+		rate = 400_000
 	}
 	pkts := buildVideoPackets(session, flags, frameID, tsMs, au, maxFrag)
 	s.cachePackets(frameID, pkts)
+	needPace := len(pkts) > 16
+	paceNext := time.Now()
 	for i, pkt := range pkts {
-		if i > 0 && i%8 == 0 {
-			s.mu.Lock()
-			next := s.paceNext
-			s.mu.Unlock()
-			if wait := time.Until(next); wait > 0 {
-				if wait > 4*time.Millisecond {
-					wait = 4 * time.Millisecond
+		if needPace && i > 0 && i%12 == 0 {
+			if wait := time.Until(paceNext); wait > 0 {
+				if wait > 2*time.Millisecond {
+					wait = 2 * time.Millisecond
 				}
 				time.Sleep(wait)
 			}
@@ -680,13 +854,13 @@ func (s *StreamManager) sendVideo(flags byte, frameID, tsMs uint32, au []byte) {
 		if _, err := s.h.videoUDP.WriteToUDP(pkt, dst); err == nil {
 			s.bytesSent.Add(uint64(len(pkt)))
 		}
-		s.mu.Lock()
-		now := time.Now()
-		if s.paceNext.Before(now.Add(-20 * time.Millisecond)) {
-			s.paceNext = now
+		if needPace {
+			now := time.Now()
+			if paceNext.Before(now.Add(-10 * time.Millisecond)) {
+				paceNext = now
+			}
+			paceNext = paceNext.Add(time.Duration(float64(len(pkt)) / rate * float64(time.Second)))
 		}
-		s.paceNext = s.paceNext.Add(time.Duration(float64(len(pkt)) / rate * float64(time.Second)))
-		s.mu.Unlock()
 	}
 }
 
@@ -715,35 +889,33 @@ func buildVideoPackets(session uint32, flags byte, frameID, tsMs uint32, au []by
 		copy(pkt[videoHeaderLen:], chunk)
 		pkts = append(pkts, pkt)
 	}
-	// FEC：大帧（尤其关键帧）每 8 片发 1 个 XOR 校验包，手机端丢任意 1 片
-	// 即可恢复，避免关键帧因丢一片整帧作废导致黑屏等下一关键帧。
-	// 校验包头：flags|flagParity，frag_index=组号，20:22=校验负载长，
-	// 22:24=该组最后一片原始长度（恢复末片时截断用）。
-	if fragCount >= 2 { // 小 P 帧也要保护：丢一片整帧作废，后续 P 帧拖影
+	// Reed-Solomon RS(k+2, k) FEC：每组 8 片生成 2 个校验包（P0/P1），
+	// 手机端同组任意丢 1 片或连续丢 2 片均可 0 延迟当场闭式恢复。
+	// 校验包头：flags|flagParity|flagRsFec，frag_index=(校验序号<<8)|组号，
+	// 20:22=校验负载长，22:24=该组最后一片原始长度。
+	if fragCount >= 2 {
 		for g := 0; g*fecGroupSize < fragCount; g++ {
 			start := g * fecGroupSize
 			end := min(start+fecGroupSize, fragCount)
-			maxLen := 0
+			shards := make([][]byte, end-start)
 			for i := start; i < end; i++ {
-				maxLen = max(maxLen, len(pkts[i])-videoHeaderLen)
+				shards[i-start] = pkts[i][videoHeaderLen:]
 			}
-			parity := make([]byte, maxLen)
-			for i := start; i < end; i++ {
-				for j, b := range pkts[i][videoHeaderLen:] {
-					parity[j] ^= b
-				}
+			p0, p1 := rsEncode2(shards)
+			lastOrigLen := uint16(len(shards[len(shards)-1]))
+			for pIdx, par := range [][]byte{p0, p1} {
+				pkt := make([]byte, videoHeaderLen+len(par))
+				pkt[0], pkt[1], pkt[2], pkt[3] = 'M', 'V', protocolVersion, flags|flagParity|flagRsFec
+				binary.LittleEndian.PutUint32(pkt[4:8], session)
+				binary.LittleEndian.PutUint32(pkt[8:12], frameID)
+				binary.LittleEndian.PutUint16(pkt[12:14], uint16((pIdx<<8)|g))
+				binary.LittleEndian.PutUint16(pkt[14:16], uint16(fragCount))
+				binary.LittleEndian.PutUint32(pkt[16:20], tsMs)
+				binary.LittleEndian.PutUint16(pkt[20:22], uint16(len(par)))
+				binary.LittleEndian.PutUint16(pkt[22:24], lastOrigLen)
+				copy(pkt[videoHeaderLen:], par)
+				pkts = append(pkts, pkt)
 			}
-			pkt := make([]byte, videoHeaderLen+maxLen)
-			pkt[0], pkt[1], pkt[2], pkt[3] = 'M', 'V', protocolVersion, flags|flagParity
-			binary.LittleEndian.PutUint32(pkt[4:8], session)
-			binary.LittleEndian.PutUint32(pkt[8:12], frameID)
-			binary.LittleEndian.PutUint16(pkt[12:14], uint16(g))
-			binary.LittleEndian.PutUint16(pkt[14:16], uint16(fragCount))
-			binary.LittleEndian.PutUint32(pkt[16:20], tsMs)
-			binary.LittleEndian.PutUint16(pkt[20:22], uint16(maxLen))
-			binary.LittleEndian.PutUint16(pkt[22:24], uint16(len(pkts[end-1])-videoHeaderLen))
-			copy(pkt[videoHeaderLen:], parity)
-			pkts = append(pkts, pkt)
 		}
 	}
 	return pkts
@@ -779,30 +951,11 @@ func buildAudioPacket(session, seq, tsSamples uint32, opus []byte, durationSampl
 // ---- H264 AnnexB -> AU ----
 
 func (s *StreamManager) pumpH264(r io.Reader) {
-	// 读管道放独立 goroutine：AnnexB 最后一个 NAL 要等下一帧起始码才能
-	// 切出，旧逻辑整帧因此晚一帧（60fps=16.7ms）才发出。编码器写完
-	// 一帧会停等下一次抓屏，管道空闲 2ms 即认定本帧写完，立即把
-	// 残余 NAL 并入 AU 发出，不再等下一帧。
-	type chunkMsg struct {
-		data []byte
-		err  error
-	}
-	ch := make(chan chunkMsg, 8)
-	go func() {
-		reader := bufio.NewReaderSize(r, 256*1024)
-		for {
-			chunk := make([]byte, 64*1024)
-			n, err := reader.Read(chunk)
-			if n > 0 {
-				ch <- chunkMsg{data: chunk[:n]}
-			}
-			if err != nil {
-				ch <- chunkMsg{err: err}
-				return
-			}
-		}
-	}()
-	var buf []byte
+	// 严格按 AnnexB 起始码切分完整 NAL 并组装 AU：绝不做超时截断（旧版
+	// idleFlush 在大关键帧写入间隙超过 10ms 时会把 IDR 拦腰砍断导致花屏）。
+	reader := bufio.NewReaderSize(r, 256*1024)
+	chunk := make([]byte, 64*1024)
+	buf := make([]byte, 0, 256*1024)
 	var au bytes.Buffer
 	auHasSlice, auKey, auConfig := false, false, false
 	flush := func() {
@@ -824,11 +977,7 @@ func (s *StreamManager) pumpH264(r io.Reader) {
 		au.Reset()
 		auHasSlice, auKey, auConfig = false, false, false
 	}
-	// idleFlush 管道空闲时把 buf 里未切出的最后一个 NAL 并入 AU 发出。
-	idleFlush := func() {
-		if !auHasSlice && au.Len() == 0 {
-			return
-		}
+	flushTail := func() {
 		if start, startLen := findStartCode(buf, 0); start >= 0 {
 			nal := buf[start+startLen:]
 			for len(nal) > 0 && nal[len(nal)-1] == 0 {
@@ -849,36 +998,16 @@ func (s *StreamManager) pumpH264(r io.Reader) {
 		buf = buf[:0]
 		flush()
 	}
-	var idleTimer *time.Timer
-	var idleC <-chan time.Time
-	armIdle := func() {
-		if idleTimer != nil {
-			idleTimer.Stop()
-		}
-		idleTimer = time.NewTimer(10 * time.Millisecond)
-		idleC = idleTimer.C
-	}
 	for {
-		select {
-		case <-idleC:
-			idleC = nil
-			idleFlush()
-		case msg := <-ch:
-			if idleTimer != nil {
-				idleTimer.Stop()
-				idleC = nil
-			}
-			if len(msg.data) > 0 {
-				buf = append(buf, msg.data...)
-				for {
-					nal, rest, ok := extractNAL(buf)
-					if !ok {
-						break
-					}
-					buf = rest
-					if len(nal) == 0 {
-						continue
-					}
+		n, err := reader.Read(chunk)
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+			for {
+				nal, rest, ok := extractNAL(buf)
+				if !ok {
+					break
+				}
+				if len(nal) > 0 {
 					nalType := nal[0] & 0x1F
 					isSlice := nalType == 1 || nalType == 5
 					if auHasSlice && (nalType == 9 || nalType == 7 ||
@@ -897,18 +1026,17 @@ func (s *StreamManager) pumpH264(r io.Reader) {
 						auConfig = true
 					}
 				}
-				if len(buf) > 8<<20 {
-					buf = buf[:0]
-				}
-				if auHasSlice || au.Len() > 0 {
-					armIdle()
-				}
+				// 搬移残余字节到 buf 开头，防止底层数组持续扩容占内存
+				copy(buf, rest)
+				buf = buf[:len(rest)]
 			}
-			if msg.err != nil {
-				idleFlush()
-				flush()
-				return
+			if len(buf) > 8<<20 {
+				buf = buf[:0]
 			}
+		}
+		if err != nil {
+			flushTail()
+			return
 		}
 	}
 }

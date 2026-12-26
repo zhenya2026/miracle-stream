@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -49,6 +50,7 @@ const (
 	wmAppTray    = 0x8001 // WM_APP+1 托盘回调
 	wmCommand    = 0x0111
 	wmDestroy    = 0x0002
+	wmLButtonUp  = 0x0202
 	wmLButtonDbl = 0x0203
 	wmRButtonUp  = 0x0205
 	nimAdd       = 0x00000000
@@ -60,10 +62,11 @@ const (
 	mfChecked    = 0x00000008
 	mfSeparator  = 0x00000800
 	tpmRightBtn  = 0x0002
-	idOpenStatus = 1001
-	idShowPIN    = 1002
-	idAutoStart  = 1003
-	idExit       = 1004
+	idOpenStatus   = 1001
+	idShowPIN      = 1002
+	idAutoStart    = 1003
+	idExit         = 1004
+	idOpenShareDir = 1005
 
 	hkeyCurrentUser = 0x80000001
 	keyQueryValue   = 0x0001
@@ -103,6 +106,16 @@ func openStatusPage() {
 	url := fmt.Sprintf("http://127.0.0.1:%d/", trayHost.cfg.WebPort)
 	procShellExecuteW.Call(0, uintptr(unsafe.Pointer(utf16Ptr("open"))),
 		uintptr(unsafe.Pointer(utf16Ptr(url))), 0, 0, 1) // SW_SHOWNORMAL
+}
+
+func openShareDir() {
+	if trayHost == nil {
+		return
+	}
+	dir := trayHost.cfg.ShareDir
+	_ = os.MkdirAll(dir, 0o755)
+	procShellExecuteW.Call(0, uintptr(unsafe.Pointer(utf16Ptr("open"))),
+		uintptr(unsafe.Pointer(utf16Ptr(dir))), 0, 0, 1)
 }
 
 func showPINBox() {
@@ -229,6 +242,7 @@ func showTrayMenu(hwnd uintptr) {
 		pin, expiry = code, until.Format("15:04")
 	}
 	procAppendMenuW.Call(menu, mfString, idOpenStatus, uintptr(unsafe.Pointer(utf16Ptr("打开状态页"))))
+	procAppendMenuW.Call(menu, mfString, idOpenShareDir, uintptr(unsafe.Pointer(utf16Ptr("打开文件互传共享目录"))))
 	procAppendMenuW.Call(menu, mfString, idShowPIN,
 		uintptr(unsafe.Pointer(utf16Ptr(fmt.Sprintf("连接码：%s（有效期至 %s）", pin, expiry)))))
 	autoStartFlags := uintptr(mfString)
@@ -251,7 +265,7 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		switch lParam {
 		case wmLButtonDbl:
 			openStatusPage()
-		case wmRButtonUp:
+		case wmLButtonUp, wmRButtonUp:
 			showTrayMenu(hwnd)
 		}
 		return 0
@@ -259,6 +273,8 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		switch wParam & 0xFFFF {
 		case idOpenStatus:
 			openStatusPage()
+		case idOpenShareDir:
+			openShareDir()
 		case idShowPIN:
 			showPINBox()
 		case idAutoStart:
@@ -332,6 +348,7 @@ func removeTrayIcon() {
 // runTray 创建隐藏窗口+托盘图标并跑消息循环（阻塞主线程）。
 // 托盘创建失败时退化为阻塞常驻，主机功能不受影响。
 func runTray(h *Host) {
+	runtime.LockOSThread()
 	trayHost = h
 	hInstance, _, _ := procGetModuleHandleW.Call(0)
 	className := utf16Ptr("MiracleStreamTray")

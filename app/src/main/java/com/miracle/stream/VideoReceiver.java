@@ -65,7 +65,8 @@ final class VideoReceiver {
         final long frameId;
         final long firstSeenMs = System.currentTimeMillis();
         final byte[][] frags;
-        final java.util.Map<Integer, byte[]> parity = new HashMap<>();
+        final java.util.Map<Integer, byte[]> parity0 = new HashMap<>();
+        final java.util.Map<Integer, byte[]> parity1 = new HashMap<>();
         final java.util.Map<Integer, Integer> parityLastLen = new HashMap<>();
         int received;
         boolean keyframe;
@@ -247,9 +248,12 @@ final class VideoReceiver {
         int fragCount = Protocol.le16(data, off + 14);
         int payloadLen = Protocol.le16(data, off + 20);
         boolean isParity = (flags & Protocol.FLAG_PARITY) != 0;
+        boolean isRsFec = (flags & Protocol.FLAG_RS_FEC) != 0;
+        int parityGroup = isRsFec ? (fragIndex & 0xFF) : fragIndex;
+        int parityIdx = isRsFec ? ((fragIndex >>> 8) & 0xFF) : 0;
         if (fragCount < 1 || fragCount > MAX_FRAGS
                 || (!isParity && fragIndex >= fragCount)
-                || (isParity && fragIndex * 8 >= fragCount)
+                || (isParity && (parityGroup * 8 >= fragCount || parityIdx > 1))
                 || payloadLen < 0 || Protocol.VIDEO_HEADER_LEN + payloadLen > len) {
             logBadPacket("分片头异常 frame=" + frameId + " frag=" + fragIndex
                     + "/" + fragCount + " payload=" + payloadLen + " len=" + len);
@@ -280,11 +284,12 @@ final class VideoReceiver {
         }
         if ((flags & Protocol.FLAG_KEYFRAME) != 0) frame.keyframe = true;
         if (isParity) {
-            if (!frame.parity.containsKey(fragIndex)) {
+            java.util.Map<Integer, byte[]> targetMap = parityIdx == 1 ? frame.parity1 : frame.parity0;
+            if (!targetMap.containsKey(parityGroup)) {
                 byte[] par = new byte[payloadLen];
                 System.arraycopy(data, off + Protocol.VIDEO_HEADER_LEN, par, 0, payloadLen);
-                frame.parity.put(fragIndex, par);
-                frame.parityLastLen.put(fragIndex, Protocol.le16(data, off + 22));
+                targetMap.put(parityGroup, par);
+                frame.parityLastLen.put(parityGroup, Protocol.le16(data, off + 22));
             }
         } else {
             if (frame.frags[fragIndex] != null) return; // 重复分片
@@ -309,35 +314,21 @@ final class VideoReceiver {
         return d >= 0x80000000L ? d - 0x100000000L : d;
     }
 
-    /** FEC 恢复：每组 8 片恰好缺 1 片且校验包已到时 XOR 还原。 */
+    /** RS-FEC 恢复：每组 8 片丢失任意 1 片或连续 2 片时 0 延迟闭式还原。 */
     private void tryRecover(FrameAsm frame) {
-        for (Map.Entry<Integer, byte[]> e : frame.parity.entrySet()) {
-            int start = e.getKey() * 8;
+        int groups = (frame.frags.length + 7) / 8;
+        for (int g = 0; g < groups; g++) {
+            byte[] p0 = frame.parity0.get(g);
+            byte[] p1 = frame.parity1.get(g);
+            if (p0 == null && p1 == null) continue;
+            int start = g * 8;
             int end = Math.min(start + 8, frame.frags.length);
-            int missing = -1;
-            for (int i = start; i < end; i++) {
-                if (frame.frags[i] == null) {
-                    if (missing >= 0) { missing = -2; break; }
-                    missing = i;
-                }
+            int lastLen = frame.parityLastLen.getOrDefault(g, 0);
+            int recovered = RsFec.recoverGroup(frame.frags, start, end, p0, p1, lastLen);
+            if (recovered > 0) {
+                frame.received += recovered;
+                logDrop("RS-FEC 恢复 " + recovered + " 片 frame=" + frame.frameId + " group=" + g);
             }
-            if (missing < 0) continue;
-            byte[] rec = e.getValue().clone();
-            for (int i = start; i < end; i++) {
-                if (i == missing) continue;
-                byte[] f = frame.frags[i];
-                for (int j = 0; j < f.length && j < rec.length; j++) rec[j] ^= f[j];
-            }
-            int len = rec.length;
-            if (missing == end - 1) {
-                int lastLen = frame.parityLastLen.getOrDefault(e.getKey(), len);
-                if (lastLen > 0 && lastLen < len) len = lastLen;
-            }
-            byte[] frag = new byte[len];
-            System.arraycopy(rec, 0, frag, 0, len);
-            frame.frags[missing] = frag;
-            frame.received++;
-            logDrop("FEC 恢复分片 frame=" + frame.frameId + " frag=" + missing);
         }
     }
 
@@ -404,20 +395,17 @@ final class VideoReceiver {
                 deliver(next);
                 continue;
             }
-            // 有缺口：找等待最久的已齐帧
+            // 有缺口：按最小 frameId 找最早的已齐帧（不能按 readyAtMs，否则乱序时会把已齐旧帧丢弃）
             FrameAsm oldest = null;
             for (FrameAsm f : ready.values()) {
-                if (oldest == null || f.readyAtMs < oldest.readyAtMs) oldest = f;
+                if (oldest == null || frameDiff(f.frameId, oldest.frameId) < 0) oldest = f;
             }
             long waited = System.currentTimeMillis() - oldest.readyAtMs;
             long gap = haveDelivered
                     ? frameDiff(oldest.frameId, lastDeliveredFrame) - 1 : 0;
             if (gap > 0 && !oldest.keyframe) {
-                // 缺口后的 P 帧引用丢失帧，喂给解码器就是打开窗口时的残影。
-                // 先报丢帧要 IDR，宁可短暂冻结最后一帧好画面，等关键帧
-                // （自然 GOP 0.5 秒或主机重启管线）到了直接跳过去交付；
-                // 500ms 还等不到才交付 P 帧兜底，防永久冻结。
-                if (waited >= 60 && lossNotifiedFor != oldest.frameId) {
+                // 先等关键帧（自然 GOP 0.5 秒），但最多只等 120ms 避免高延迟卡死。
+                if (waited >= 45 && lossNotifiedFor != oldest.frameId) {
                     lossNotifiedFor = oldest.frameId;
                     logDrop("帧号跳变丢 " + gap + " 帧（NACK 未恢复），等关键帧清残影");
                     callback.onLoss();
@@ -433,9 +421,9 @@ final class VideoReceiver {
                     deliver(key); // pruneOlderThan 会清掉缺口后的坏 P 帧
                     continue;
                 }
-                if (waited < 500) break; // 等关键帧，不交付坏 P 帧
+                if (waited < 120) break; // 短等关键帧，超过 120ms 立即兜底交付不卡顿
             }
-            if (oldest.keyframe || waited >= 60) {
+            if (oldest.keyframe || waited >= 45) {
                 if (gap > 0) {
                     framesDropped += gap;
                     if (lossNotifiedFor != oldest.frameId) {
@@ -499,8 +487,11 @@ final class VideoReceiver {
                 if (annexB[i + 2] == 1) nalPos = i + 3;
                 else if (annexB[i + 2] == 0 && annexB[i + 3] == 1) nalPos = i + 4;
                 if (nalPos > 0 && nalPos < annexB.length) {
-                    int type = annexB[nalPos] & 0x1F;
-                    if (type == 5 || type == 7) return true;
+                    int h264Type = annexB[nalPos] & 0x1F;
+                    int hevcType = (annexB[nalPos] >> 1) & 0x3F;
+                    if (h264Type == 5 || h264Type == 7
+                            || hevcType == 19 || hevcType == 20 || hevcType == 21
+                            || hevcType == 32 || hevcType == 33) return true;
                     i = nalPos;
                 }
             }

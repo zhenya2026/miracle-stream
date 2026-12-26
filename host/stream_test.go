@@ -7,16 +7,17 @@ import (
 	"testing"
 )
 
-// A 路视频包格式：'MV' 24B 小端头，分片 ≤1200
+// A 路视频包格式：'MV' 24B 小端头，分片 ≤1200 + RS(k+2,k) 双校验包
 func TestBuildVideoPackets(t *testing.T) {
 	au := bytes.Repeat([]byte{0xAB}, 2500)
 	pkts := buildVideoPackets(0x11223344, flagKeyframe|flagConfig, 7, 123456, au, 1200)
-	// 3 数据分片 + 1 FEC 校验包（小帧也保护，丢一片可恢复）
-	if len(pkts) != 4 {
-		t.Fatalf("分片数=%d 期望4（3数据+1校验）", len(pkts))
+	// 3 数据分片 + 2 RS FEC 校验包（任意丢 2 片均可恢复）
+	if len(pkts) != 5 {
+		t.Fatalf("分片数=%d 期望5（3数据+2RS校验）", len(pkts))
 	}
-	if pkts[3][3]&flagParity == 0 {
-		t.Fatalf("第4包应为 FEC 校验包 flags=%d", pkts[3][3])
+	if pkts[3][3]&(flagParity|flagRsFec) != (flagParity|flagRsFec) ||
+		pkts[4][3]&(flagParity|flagRsFec) != (flagParity|flagRsFec) {
+		t.Fatalf("第4/5包应为 RS FEC 校验包 flags=%d,%d", pkts[3][3], pkts[4][3])
 	}
 	pkts = pkts[:3]
 	var reassembled []byte

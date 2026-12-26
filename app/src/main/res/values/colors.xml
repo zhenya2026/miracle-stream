@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 浅色现代极简调色板（类 ToDesk / 向日葵） -->
+    <color name="bg_page">#F5F7FA</color>
+    <color name="bg_surface">#FFFFFF</color>
+    <color name="bg_surface_subtle">#F1F5F9</color>
+    <color name="stroke_card">#E2E8F0</color>
+    <color name="divider_line">#EDF2F7</color>
+
+    <color name="brand_primary">#2563EB</color>
+    <color name="brand_primary_dark">#1D4ED8</color>
+    <color name="brand_primary_soft">#EFF6FF</color>
+    <color name="brand_teal">#0D9488</color>
+    <color name="brand_teal_soft">#ECFDF5</color>
+
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#64748B</color>
+    <color name="text_muted">#94A3B8</color>
+
+    <color name="status_online">#10B981</color>
+    <color name="status_online_bg">#ECFDF5</color>
+    <color name="status_offline">#64748B</color>
+    <color name="status_offline_bg">#F1F5F9</color>
+    <color name="status_danger">#DC2626</color>
+    <color name="status_danger_soft">#FEF2F2</color>
+
+    <!-- 串流页深色毛玻璃抽屉（不刺眼，便于在游戏/视频上操作） -->
+    <color name="stream_drawer_bg">#F2111827</color>
+    <color name="stream_card_bg">#1E293B</color>
+    <color name="stream_card_stroke">#334155</color>
+    <color name="stream_text_primary">#F8FAFC</color>
+    <color name="stream_text_secondary">#94A3B8</color>
+    <color name="stream_accent">#38BDF8</color>
+    <color name="stream_danger">#F87171</color>
+</resources>

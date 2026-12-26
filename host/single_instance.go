@@ -225,7 +225,7 @@ func processInfo(pid int) string {
 
 func looksLikeHost(info string) bool {
 	lower := strings.ToLower(info)
-	for _, kw := range []string{"miracle", "电脑主机", "奇迹串流", "奇迹", "host"} {
+	for _, kw := range []string{"miracle", "电脑主机", "奇迹串流", "奇迹"} {
 		if strings.Contains(lower, kw) {
 			return true
 		}

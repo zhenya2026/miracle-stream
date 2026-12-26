@@ -74,7 +74,7 @@ func openWaveMicSink(device string, sampleRate, channels int) (micSink, string, 
 			devID, devName = int(i), name
 			break
 		}
-		if devID < 0 && strings.Contains(lower, "cable") || strings.Contains(lower, "vb-audio") || strings.Contains(lower, "virtual") {
+		if devID < 0 && (strings.Contains(lower, "cable") || strings.Contains(lower, "vb-audio") || strings.Contains(lower, "virtual")) {
 			devID, devName = int(i), name
 		}
 	}

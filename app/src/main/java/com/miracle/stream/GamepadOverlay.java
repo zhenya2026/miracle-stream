@@ -110,6 +110,7 @@ final class GamepadOverlay extends View {
     private final SharedPreferences prefs;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Listener listener;
+    private boolean locked = true; // true=按键外吞触摸防误触；false=按键外透传给下层画面操作鼠标
     private boolean editMode;
     private Control editDrag;
     private float editOffX, editOffY;
@@ -182,6 +183,14 @@ final class GamepadOverlay extends View {
     float deadzoneValue() { return deadzoneSetting; }
     boolean vibrateEnabled() { return vibrateSetting; }
     boolean swapABEnabled() { return swapABSetting; }
+
+    void setLocked(boolean locked) {
+        this.locked = locked;
+    }
+
+    boolean isLocked() {
+        return locked;
+    }
 
     boolean isEditMode() {
         return editMode;
@@ -490,7 +499,18 @@ final class GamepadOverlay extends View {
         }
 
         switch (action) {
-            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_DOWN: {
+                Control c = hit(px, py);
+                if (c != null && !pointerMap.containsValue(c)) {
+                    pointerMap.put(pointerId, c);
+                    applyTouch(c, px, py, true);
+                    vibrate();
+                } else if (!locked) {
+                    // 未锁定时，点在按键外区域透传给下层 SurfaceView 操作鼠标/触摸
+                    return false;
+                }
+                break;
+            }
             case MotionEvent.ACTION_POINTER_DOWN: {
                 Control c = hit(px, py);
                 if (c != null && !pointerMap.containsValue(c)) {
@@ -498,7 +518,6 @@ final class GamepadOverlay extends View {
                     applyTouch(c, px, py, true);
                     vibrate();
                 }
-                // 点在按键外：什么都不做（锁定核心），更不触发下层鼠标
                 break;
             }
             case MotionEvent.ACTION_MOVE: {

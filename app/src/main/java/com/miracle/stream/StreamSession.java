@@ -48,6 +48,8 @@ final class StreamSession implements StreamControl {
     private volatile int height;
     private volatile int fps;
     private volatile int bitrateKbps;
+    private final boolean preferHevc;
+    private final boolean preferHdr;
 
     private VideoReceiver video;
     private AudioReceiver audio;
@@ -97,6 +99,12 @@ final class StreamSession implements StreamControl {
 
     StreamSession(String host, String pairingCode, int width, int height,
                   Probe.Logger logger, StreamControl.Callback callback, int fps, int bitrateKbps) {
+        this(host, pairingCode, width, height, logger, callback, fps, bitrateKbps, false, false);
+    }
+
+    StreamSession(String host, String pairingCode, int width, int height,
+                  Probe.Logger logger, StreamControl.Callback callback, int fps, int bitrateKbps,
+                  boolean preferHevc, boolean preferHdr) {
         // host 可带端口 host:port（公网直连改端口时用），默认协议端口
         ControlEndpoint endpoint = new ControlEndpoint(host);
         this.host = endpoint.host;
@@ -108,6 +116,8 @@ final class StreamSession implements StreamControl {
         this.callback = callback;
         this.fps = fps;
         this.bitrateKbps = bitrateKbps;
+        this.preferHevc = preferHevc;
+        this.preferHdr = preferHevc && preferHdr;
     }
 
     private static String parseCode(String sessionUrl) {
@@ -146,6 +156,7 @@ final class StreamSession implements StreamControl {
 
                     @Override
                     public void onLoss() {
+                        callback.onVideoLoss();
                         requestIdrThrottled();
                     }
                 });
@@ -198,8 +209,10 @@ final class StreamSession implements StreamControl {
         start.put("fps", fps);
         start.put("bitrate_kbps", bitrateKbps);
         JSONObject videoCfg = new JSONObject();
-        videoCfg.put("codec", "h264");
+        videoCfg.put("codec", preferHevc ? "hevc" : "h264");
+        videoCfg.put("hdr", preferHdr);
         videoCfg.put("format", "annexb");
+        videoCfg.put("fec", "rs");
         videoCfg.put("max_frag_payload", Protocol.MAX_FRAG_PAYLOAD);
         start.put("video", videoCfg);
         JSONObject audioCfg = new JSONObject();
@@ -220,12 +233,16 @@ final class StreamSession implements StreamControl {
             throw new IllegalStateException("电脑拒绝开始串流：" + msg);
         }
         sessionId = started.optInt("session_id", 0);
+        String actualCodec = started.optString("codec", "h264");
+        boolean actualHdr = started.optBoolean("hdr", false);
+        callback.onVideoFormat(actualCodec, actualHdr);
         JSONObject cursor = started.optJSONObject("cursor");
         if (cursor != null) {
             callback.onCursorSync(cursor.optDouble("x", 0.5), cursor.optDouble("y", 0.5),
                     cursor.optInt("desktop_w", 0), cursor.optInt("desktop_h", 0));
         }
         logger.log("协商完成 session_id=" + sessionId
+                + " codec=" + actualCodec + (actualHdr ? " HDR10" : " SDR")
                 + " 实际 " + started.optInt("width", width) + "x"
                 + started.optInt("height", height) + "x"
                 + started.optInt("fps", fps) + " 码率"
@@ -276,6 +293,28 @@ final class StreamSession implements StreamControl {
             if (bitrateKbps > 0) this.bitrateKbps = bitrateKbps;
             logger.log("已请求实时调整 " + width + "x" + height + "x" + fps
                     + " 码率" + bitrateKbps);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean requestDesktopResolutions() {
+        if (!controlConnected || stopped) return false;
+        send("list_resolutions");
+        return true;
+    }
+
+    public boolean setDesktopResolution(int w, int h) {
+        if (!controlConnected || stopped || w <= 0 || h <= 0) return false;
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "set_desktop_res");
+            msg.put("width", w);
+            msg.put("height", h);
+            sendControlMessage(msg);
+            this.width = w;
+            this.height = h;
             return true;
         } catch (Exception e) {
             return false;
@@ -349,6 +388,14 @@ final class StreamSession implements StreamControl {
                                     ? "（" + msg.optString("reason") + "）" : ""));
                         }
                         return;
+                    case "stream_reconfigured":
+                        JSONObject rpos = msg.optJSONObject("cursor");
+                        if (rpos != null) {
+                            callback.onCursorSync(rpos.optDouble("x", 0.5), rpos.optDouble("y", 0.5),
+                                    rpos.optInt("desktop_w"), rpos.optInt("desktop_h"));
+                        }
+                        forwardToListener(msg);
+                        break;
                     case Protocol.MSG_ERROR:
                         logger.log("control 电脑报错 code=" + msg.optString("code")
                                 + " " + msg.optString("message"));

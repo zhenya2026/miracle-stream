@@ -6,6 +6,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"log"
 	"net/http"
 	"os"
@@ -39,13 +40,21 @@ func (h *Host) serveWeb() {
 	})
 	mux.HandleFunc("/api/status", h.webStatus)
 	mux.HandleFunc("/api/pin/regen", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		pin := h.newPIN()
 		log.Printf("网页界面刷新配对 PIN：%s", pin)
-		h.webStatus(w, r)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	mux.HandleFunc("/api/stream/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		h.stream.Stop("网页界面停止")
-		h.webStatus(w, r)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	addr := fmt.Sprintf("127.0.0.1:%d", h.cfg.WebPort)
 	log.Printf("网页界面 http://%s/", addr)
@@ -125,8 +134,16 @@ button{padding:8px 16px;font-size:15px}</style></head><body>
 <div>文件传输目录：%s</div>
 <form method="post" action="/api/stream/stop"><button>停止串流</button></form>
 </div><p>页面每 3 秒自动刷新 · %s</p></body></html>`,
-		strings.Join(localIPv4s(), " / "), st["pin_expiry"], st["pin"],
-		st["token"], streamText, ffmpegText, st["encoder_config"], encText,
-		st["capture_config"], h.cfg.ControlPort, h.cfg.VideoPort,
-		h.cfg.AudioPort, st["share_dir"], st["time"])
+		html.EscapeString(strings.Join(localIPv4s(), " / ")),
+		html.EscapeString(fmt.Sprint(st["pin_expiry"])),
+		html.EscapeString(fmt.Sprint(st["pin"])),
+		html.EscapeString(fmt.Sprint(st["token"])),
+		html.EscapeString(streamText),
+		html.EscapeString(ffmpegText),
+		html.EscapeString(fmt.Sprint(st["encoder_config"])),
+		html.EscapeString(encText),
+		html.EscapeString(fmt.Sprint(st["capture_config"])),
+		h.cfg.ControlPort, h.cfg.VideoPort, h.cfg.AudioPort,
+		html.EscapeString(fmt.Sprint(st["share_dir"])),
+		html.EscapeString(fmt.Sprint(st["time"])))
 }

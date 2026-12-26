@@ -230,10 +230,16 @@ func (c *connHandler) dispatch(msg map[string]any) bool {
 		params := StreamParams{
 			Width: int(numOr(msg, "width", 0)), Height: int(numOr(msg, "height", 0)),
 			FPS: int(numOr(msg, "fps", 0)), BitrateKbps: int(numOr(msg, "bitrate_kbps", 0)),
-			Audio: true, AudioFrameMs: 10, MaxFrag: mediaPayloadMax,
+			Audio: true, AudioFrameMs: 10, MaxFrag: mediaPayloadMax, Codec: "h264",
 		}
 		if v, ok := msg["video"].(map[string]any); ok {
 			params.MaxFrag = int(numOr(v, "max_frag_payload", mediaPayloadMax))
+			if c, ok := v["codec"].(string); ok && c != "" {
+				params.Codec = strings.ToLower(strings.TrimSpace(c))
+			}
+			if hdr, ok := v["hdr"].(bool); ok {
+				params.HDR = hdr
+			}
 		}
 		if a, ok := msg["audio"].(map[string]any); ok {
 			params.AudioFrameMs = int(numOr(a, "frame_ms", 10))
@@ -254,11 +260,38 @@ func (c *connHandler) dispatch(msg map[string]any) bool {
 		params := StreamParams{Width: int(numOr(msg, "width", 0)),
 			Height: int(numOr(msg, "height", 0)), FPS: int(numOr(msg, "fps", 0)),
 			BitrateKbps: int(numOr(msg, "bitrate_kbps", 0))}
+		if changeDesk, _ := msg["change_desktop"].(bool); changeDesk && params.Width > 0 && params.Height > 0 {
+			if err := setDesktopResolution(params.Width, params.Height); err != nil {
+				log.Printf("切换电脑桌面分辨率失败（继续仅调串流分辨率）：%v", err)
+			}
+		}
 		res, err := h.stream.Reconfigure(params)
 		if err != nil {
 			c.sendErr("reconfigure_failed", err.Error())
 		} else {
 			c.send(res)
+		}
+	case "list_resolutions":
+		dw, dh := desktopSize()
+		c.send(map[string]any{
+			"type":        "resolutions",
+			"desktop_w":   dw,
+			"desktop_h":   dh,
+			"resolutions": listDesktopResolutions(),
+		})
+	case "set_desktop_res":
+		w := int(numOr(msg, "width", 0))
+		hgt := int(numOr(msg, "height", 0))
+		if err := setDesktopResolution(w, hgt); err != nil {
+			c.sendErr("desktop_res_failed", err.Error())
+		} else {
+			res, err := h.stream.Reconfigure(StreamParams{Width: w, Height: hgt})
+			if err != nil {
+				dw, dh := desktopSize()
+				c.send(map[string]any{"type": "ok", "desktop_w": dw, "desktop_h": dh, "message": fmt.Sprintf("电脑分辨率已切换为 %dx%d", w, hgt)})
+			} else {
+				c.send(res)
+			}
 		}
 	case "request_idr":
 		h.stream.RequestIDR()
@@ -478,11 +511,16 @@ func (c *connHandler) download(msg map[string]any) bool {
 	c.send(map[string]any{"type": "download_start", "name": name,
 		"size": info.Size()})
 	sha := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(c.writer, sha), f); err != nil {
-		log.Printf("%s 下载中断 %s：%v", c.peer, name, err)
+	c.sendMu.Lock()
+	_, copyErr := io.Copy(io.MultiWriter(c.writer, sha), f)
+	if copyErr == nil {
+		copyErr = c.writer.Flush()
+	}
+	c.sendMu.Unlock()
+	if copyErr != nil {
+		log.Printf("%s 下载中断 %s：%v", c.peer, name, copyErr)
 		return false
 	}
-	c.writer.Flush()
 	c.send(map[string]any{"type": "download_end", "name": name,
 		"size": info.Size(), "sha256": hex.EncodeToString(sha.Sum(nil))})
 	log.Printf("%s 下载 %s（%d 字节）", c.peer, name, info.Size())
@@ -500,8 +538,15 @@ func (c *connHandler) mic(msg map[string]any) bool {
 	go func() { sk, nt, er := openMicSink(c.h.cfg, sampleRate, channels, bits); openCh <- micOpen{sk, nt, er} }()
 	var sink micSink; var note string; var err error
 	select {
-	case r := <-openCh: sink, note, err = r.sink, r.note, r.err
-	case <-time.After(3 * time.Second): err = fmt.Errorf("打开虚拟声卡超时：请确认已安装 VB-CABLE 并重启电脑主机程序")
+	case r := <-openCh:
+		sink, note, err = r.sink, r.note, r.err
+	case <-time.After(3 * time.Second):
+		err = fmt.Errorf("打开虚拟声卡超时：请确认已安装 VB-CABLE 并重启电脑主机程序")
+		go func() {
+			if r := <-openCh; r.sink != nil {
+				r.sink.Close()
+			}
+		}()
 	}
 	if err != nil {
 		c.sendErr("mic_unavailable", err.Error())
